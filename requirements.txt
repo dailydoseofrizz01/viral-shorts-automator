@@ -1,0 +1,7 @@
+yt-dlp
+youtube-transcript-api
+google-genai
+openai-whisper
+google-api-python-client
+google-auth-oauthlib
+requests
