@@ -1,0 +1,896 @@
+import base64
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+from google import genai
+from google.genai import types
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+from youtube_transcript_api import YouTubeTranscriptApi
+
+# ================= CONFIGURATION =================
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+IG_API_VERSION = os.getenv("IG_API_VERSION", "v26.0")
+SCHEDULE_OFFSET_MINUTES = int(os.getenv("SCHEDULE_OFFSET_MINUTES", "10"))
+MAX_SHORT_SECONDS = 58.0  # Keep strictly under 60s for Shorts & Reels
+
+# Viral Caption Styling (1080x1920 vertical canvas)
+CAPTION_FONT_NAME = "Montserrat ExtraBold"
+CAPTION_FONT_SIZE = 92
+CAPTION_WORDS_PER_CHUNK = 3
+CAPTION_MARGIN_V = 440  # Safe height above YouTube Shorts & Instagram Reels bottom UI
+
+WORK_DIR = Path("work_tmp")
+ASSETS_DIR = Path("assets")
+MEMES_DIR = ASSETS_DIR / "memes"
+AUDIO_DIR = ASSETS_DIR / "audio"
+FONTS_DIR = ASSETS_DIR / "fonts"
+WATERMARK_IMG = ASSETS_DIR / "watermark.png"
+EDITOR_SCRIPT = Path("editor_tool/scripts/edit.sh")
+HISTORY_FILE = Path("posted_history.json")
+SOURCES_FILE = Path("sources.txt")
+COOKIES_FILE = WORK_DIR / "cookies.txt"
+
+
+# ================= UTILITIES =================
+def run_cmd(cmd, check=True):
+    print(f"[CMD] {' '.join(map(str, cmd))}")
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        print(f"[STDERR]\n{res.stderr[-2000:]}")
+        raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
+    return res
+
+
+def get_duration(video_path: Path) -> float:
+    res = run_cmd([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+    ])
+    return float(res.stdout.strip())
+
+
+def has_audio_stream(video_path: Path) -> bool:
+    res = run_cmd([
+        "ffprobe", "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=codec_type",
+        "-of", "csv=p=0",
+        str(video_path),
+    ], check=False)
+    return bool(res.stdout.strip())
+
+
+def sec_to_hhmmss(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:05.2f}"
+
+
+def fmt_ass_time(seconds: float) -> str:
+    total_cs = max(0, int(round(float(seconds) * 100)))
+    h, rem = divmod(total_cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, cs = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def load_history() -> dict:
+    if HISTORY_FILE.exists():
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("clips", {})
+            data.setdefault("recent_memes", [])
+            data.setdefault("recent_audio", [])
+            return data
+    return {"clips": {}, "recent_memes": [], "recent_audio": []}
+
+
+def save_history(history: dict):
+    history["recent_memes"] = history.get("recent_memes", [])[-6:]
+    history["recent_audio"] = history.get("recent_audio", [])[-6:]
+    HISTORY_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+
+def setup_cookies_arg() -> list:
+    """Writes optional Netscape cookies secret (plain or base64) for IG/TikTok/restricted YT downloads."""
+    raw = os.getenv("YTDLP_COOKIES", "").strip()
+    if not raw:
+        return []
+    try:
+        if "# Netscape" not in raw and "\t" not in raw:
+            decoded = base64.b64decode(raw).decode("utf-8", errors="ignore")
+            COOKIES_FILE.write_text(decoded, encoding="utf-8")
+        else:
+            COOKIES_FILE.write_text(raw, encoding="utf-8")
+        return ["--cookies", str(COOKIES_FILE)]
+    except Exception as e:
+        print(f"[WARN] Could not parse YTDLP_COOKIES: {e}")
+        return []
+
+
+# ================= STEP 1: DISCOVER & DOWNLOAD SOURCE =================
+def pick_next_source(history: dict, cookies_arg: list) -> dict:
+    """Picks an unposted long-form video, Short, Reel, or search result from sources.txt."""
+    lines = [
+        l.strip() for l in SOURCES_FILE.read_text(encoding="utf-8").splitlines()
+        if l.strip() and not l.strip().startswith("#")
+    ]
+    random.shuffle(lines)
+    clips_log = history["clips"]
+
+    for entry in lines:
+        res = run_cmd(
+            ["yt-dlp", *cookies_arg, "--flat-playlist", "--dump-single-json", "--no-warnings", entry],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            print(f"[WARN] Skipping unreachable source: {entry}")
+            continue
+
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            continue
+
+        candidates = data.get("entries") or [data]
+        random.shuffle(candidates)
+
+        for item in candidates:
+            if not item:
+                continue
+            url = item.get("webpage_url") or item.get("url") or entry
+            extractor = (item.get("extractor_key") or item.get("ie_key") or "web").lower()
+            raw_id = item.get("id") or hashlib.md5(url.encode()).hexdigest()[:12]
+
+            if not url.startswith("http") and "youtube" in extractor:
+                url = f"https://www.youtube.com/watch?v={raw_id}"
+
+            uid = f"{extractor}_{raw_id}"
+            duration = item.get("duration") or 0
+            prev_clips = clips_log.get(uid, [])
+
+            # Up to 3 distinct clips from long-form videos (>= 3 min), 1 from Shorts/Reels
+            max_uses = 3 if duration >= 180 else 1
+            if len(prev_clips) < max_uses:
+                return {
+                    "uid": uid,
+                    "raw_id": raw_id,
+                    "is_youtube": "youtube" in extractor or "youtu.be" in url or "youtube.com" in url,
+                    "url": url,
+                    "title": item.get("title") or "Public Rizz Moment",
+                    "duration": duration,
+                    "used_ranges": prev_clips,
+                }
+
+    raise RuntimeError("No unposted videos left in sources.txt. Add more links or search queries!")
+
+
+def fetch_transcript_text(source: dict, video_path: Path) -> str:
+    """Fetches timestamped transcript via YouTubeTranscriptApi, falling back to local Whisper."""
+    if source["is_youtube"]:
+        try:
+            ytt_api = YouTubeTranscriptApi()
+            fetched = ytt_api.fetch(source["raw_id"], languages=["en", "en-US", "en-GB", "hi"])
+            lines = [f"[{s.start:.1f}s] {s.text}" for s in fetched]
+            if lines:
+                return "\n".join(lines)
+        except Exception as e:
+            print(f"[WARN] YouTube transcript unavailable ({e}). Falling back to Whisper...")
+
+    whisper_out = WORK_DIR / "whisper_src"
+    whisper_out.mkdir(exist_ok=True)
+    run_cmd([
+        "whisper", str(video_path),
+        "--model", "tiny",
+        "--language", "en",
+        "--output_format", "json",
+        "--output_dir", str(whisper_out),
+    ])
+    json_files = list(whisper_out.glob("*.json"))
+    if not json_files:
+        return "[0.0s] Street interaction clip"
+    data = json.loads(json_files[0].read_text(encoding="utf-8"))
+    return "\n".join(
+        f"[{seg['start']:.1f}s] {seg['text'].strip()}"
+        for seg in data.get("segments", [])
+    ) or "[0.0s] Street interaction clip"
+
+
+# ================= STEP 2: GEMINI VIRAL DIRECTOR =================
+def analyze_viral_moment(
+    client: genai.Client,
+    transcript: str,
+    video_duration: float,
+    used_ranges: list,
+    recent_memes: list,
+    recent_audio: list,
+) -> dict:
+    """Selects viral timestamps, best-matching meme cutaway, audio drop, hook, and metadata."""
+    available_memes = sorted(p.name for p in MEMES_DIR.glob("*.mp4")) if MEMES_DIR.exists() else []
+    available_audio = sorted(
+        p.name for p in AUDIO_DIR.iterdir()
+        if p.suffix.lower() in (".mp3", ".wav", ".m4a")
+    ) if AUDIO_DIR.exists() else []
+
+    prompt = f"""
+You are a viral YouTube Shorts & Instagram Reels editor running the channel "Daily Dose of Rizz" (public rizz, street interviews, pickup lines, funny rejections, and meme edits).
+
+Analyze this timestamped transcript (total duration: {video_duration:.1f}s).
+Previously clipped ranges to AVOID: {json.dumps(used_ranges)}
+
+Available local meme cutaways: {json.dumps(available_memes)}
+Recently used memes (AVOID repeating these if others fit): {json.dumps(recent_memes[-3:])}
+
+Available local audio/music drops: {json.dumps(available_audio)}
+Recently used audio (AVOID repeating unless "love_me" is clearly the best fit for a smooth rizz moment): {json.dumps(recent_audio[-2:])}
+
+Pick the SINGLE most viral, smooth, awkward, or hilarious moment (15 to 42 seconds long; if the video is already <= 42s, tighten around the best part).
+
+Return ONLY valid JSON matching this exact schema:
+{{
+  "start_sec": 10.0,
+  "end_sec": 35.0,
+  "punchline_offset_sec": 15.0,
+  "vibe": "smooth_rizz",
+  "meme_file": "shrek_smirk_smooth_rizz.mp4",
+  "audio_file": "love_me_smooth_rizz.mp3",
+  "hook_text": "BRO HAD UNSPOKEN RIZZ 💀",
+  "hook_color": "yellow",
+  "title": "Bro Really Used This Line in Public 😳 #rizz #shorts",
+  "caption": "W Rizz or L Rizz? Drop your rating below 👇🔥\\n\\n#rizz #publicrizz #publicinterview #streetinterview #rizzmemes #wrizz #shorts #reels",
+  "tags": ["rizz", "publicrizz", "publicinterview", "streetinterview", "rizzmemes", "wrizz", "pickuplines", "shorts", "viral"]
+}}
+
+Rules:
+- `punchline_offset_sec` = seconds AFTER `start_sec` where the smooth rizz line or punchline hits (triggers meme cutaway + audio drop + zoom-in).
+- `vibe` must be one of: "smooth_rizz", "awkward_fail", "shocking_twist".
+- Pick `meme_file` ONLY from Available local meme cutaways (or "" if empty).
+- Pick `audio_file` ONLY from Available local audio/music drops (or "" if empty). Use the "love_me" audio file when the clip has a smooth/flirty W-rizz moment; rotate other tracks for rejections or comedic twists.
+- `hook_text` must be 3–6 words, ALL CAPS, catchy, no quotes.
+- `hook_color` must be one of: "yellow", "white", "cyan".
+- `title` must be under 90 characters and include #rizz #shorts.
+
+TRANSCRIPT:
+{transcript[:18000]}
+"""
+
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.75,
+        ),
+    )
+    plan = json.loads(response.text)
+
+    # Clamp timestamps safely
+    start = max(0.0, float(plan.get("start_sec", 0.0)))
+    end = min(video_duration, float(plan.get("end_sec", min(video_duration, start + 32.0))))
+    if end - start < 7.0:
+        start = 0.0
+        end = min(video_duration, 35.0)
+    if end - start > 48.0:
+        end = start + 48.0
+
+    clip_len = end - start
+    punch = float(plan.get("punchline_offset_sec", clip_len * 0.6))
+    punch = max(2.5, min(clip_len - 2.5, punch))
+
+    # Validate chosen assets exist; fallback to a fresh random asset if needed
+    if available_memes and plan.get("meme_file") not in available_memes:
+        fresh = [m for m in available_memes if m not in recent_memes[-3:]] or available_memes
+        plan["meme_file"] = random.choice(fresh)
+    if available_audio and plan.get("audio_file") not in available_audio:
+        fresh = [a for a in available_audio if a not in recent_audio[-2:]] or available_audio
+        plan["audio_file"] = random.choice(fresh)
+
+    plan["start_sec"] = round(start, 2)
+    plan["end_sec"] = round(end, 2)
+    plan["punchline_offset_sec"] = round(punch, 2)
+    return plan
+
+
+# ================= STEP 3: AI WATERMARK DETECTION & BLURRING =================
+def detect_and_blur_watermarks(client: genai.Client, vertical_clip: Path) -> Path:
+    """
+    Samples 2 frames from the 1080x1920 clip, asks Gemini Vision for third-party watermarks,
+    channel logos, or @handles, and cleanly blurs them with FFmpeg boxblur overlays.
+    """
+    dur = get_duration(vertical_clip)
+    sample_times = [max(0.5, dur * 0.25), max(1.0, dur * 0.75)]
+    parts = []
+
+    for idx, ts in enumerate(sample_times):
+        frame_path = WORK_DIR / f"wm_sample_{idx}.jpg"
+        run_cmd([
+            "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(vertical_clip),
+            "-frames:v", "1", "-q:v", "3", str(frame_path),
+        ], check=False)
+        if frame_path.exists():
+            parts.append(types.Part.from_bytes(
+                data=frame_path.read_bytes(),
+                mime_type="image/jpeg",
+            ))
+
+    if not parts:
+        return vertical_clip
+
+    vision_prompt = """
+Inspect these frames from a 1080x1920 vertical video.
+Identify ONLY third-party watermarks, creator @usernames, TikTok/Instagram/YouTube channel logos, or corner channel badges overlaid on the video.
+Do NOT flag people's faces, real-world signs in the background, or regular spoken captions in the middle of the screen.
+
+Return ONLY valid JSON:
+{
+  "watermarks": [
+    {"label": "tiktok_logo", "box_2d": [ymin, xmin, ymax, xmax]}
+  ]
+}
+Where ymin, xmin, ymax, xmax are integers on a 0 to 1000 normalized scale.
+Return {"watermarks": []} if no watermarks or creator handles are visible.
+"""
+
+    boxes_px = []
+    try:
+        res = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[*parts, vision_prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        wm_data = json.loads(res.text)
+        for item in wm_data.get("watermarks", [])[:5]:
+            b = item.get("box_2d", [])
+            if len(b) != 4:
+                continue
+            ymin, xmin, ymax, xmax = [int(v) for v in b]
+            pad = 12
+            x1 = max(0, int(xmin * 1080 / 1000) - pad)
+            y1 = max(0, int(ymin * 1920 / 1000) - pad)
+            x2 = min(1080, int(xmax * 1080 / 1000) + pad)
+            y2 = min(1920, int(ymax * 1920 / 1000) + pad)
+
+            w = ((x2 - x1) // 2) * 2
+            h = ((y2 - y1) // 2) * 2
+            if w >= 24 and h >= 24 and (w * h) < (1080 * 1920 * 0.18):
+                boxes_px.append((x1, y1, w, h))
+    except Exception as e:
+        print(f"[WARN] Watermark vision check skipped ({e}).")
+        return vertical_clip
+
+    if not boxes_px:
+        print("[Watermark] No third-party watermarks detected.")
+        return vertical_clip
+
+    print(f"[Watermark] Blurring {len(boxes_px)} detected watermark region(s): {boxes_px}")
+    cleaned_clip = WORK_DIR / "step1b_cleaned.mp4"
+
+    n = len(boxes_px)
+    split_labels = "".join(f"[c{i}]" for i in range(n))
+    filters = [f"[0:v]split={n + 1}[base]{split_labels}"]
+    prev = "[base]"
+
+    for i, (x, y, w, h) in enumerate(boxes_px):
+        lr = max(2, min(18, min(w, h) // 4))
+        cr = max(1, min(9, min(w, h) // 8))
+        filters.append(f"[c{i}]crop={w}:{h}:{x}:{y},boxblur={lr}:2:{cr}:2[b{i}]")
+        out_lbl = f"[v{i}]" if i < n - 1 else "[vout]"
+        filters.append(f"{prev}[b{i}]overlay={x}:{y}{out_lbl}")
+        prev = out_lbl
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(vertical_clip),
+        "-filter_complex", ";".join(filters),
+        "-map", "[vout]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+        str(cleaned_clip),
+    ])
+    return cleaned_clip
+
+
+# ================= STEP 4: WORD-BY-WORD VIRAL CAPTIONS =================
+def generate_and_burn_viral_captions(
+    video_path: Path,
+    out_path: Path,
+    font_name: str = CAPTION_FONT_NAME,
+    font_size: int = CAPTION_FONT_SIZE,
+    highlight_color: str = "red",  # "red" (Clipocracy style) or "yellow" (Hormozi style)
+    words_per_chunk: int = CAPTION_WORDS_PER_CHUNK,
+) -> Path:
+    """
+    Transcribes with Whisper word-level timestamps and burns bold, uppercase,
+    word-by-word active-highlighted ASS captions positioned above Shorts/Reels UI.
+    """
+    cap_dir = WORK_DIR / "word_caps"
+    cap_dir.mkdir(exist_ok=True)
+
+    run_cmd([
+        "whisper", str(video_path),
+        "--model", "base",
+        "--language", "en",
+        "--word_timestamps", "True",
+        "--output_format", "json",
+        "--output_dir", str(cap_dir),
+    ])
+
+    json_files = list(cap_dir.glob("*.json"))
+    if not json_files:
+        shutil.copy(video_path, out_path)
+        return out_path
+
+    data = json.loads(json_files[0].read_text(encoding="utf-8"))
+    words = []
+    for seg in data.get("segments", []):
+        for w in seg.get("words", []):
+            txt = w.get("word", "").strip()
+            if txt:
+                words.append({
+                    "text": txt.upper().replace("{", "").replace("}", "").replace("\\", ""),
+                    "start": float(w["start"]),
+                    "end": float(w["end"]),
+                })
+
+    if not words:
+        shutil.copy(video_path, out_path)
+        return out_path
+
+    # ASS uses &HAABBGGRR (BGR order): bright red = 002424FF, bright yellow = 0000FFFF
+    active_hex = "&H002424FF&" if highlight_color == "red" else "&H0000FFFF&"
+    white_hex = "&H00FFFFFF&"
+
+    ass_header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Viral,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,9,4,2,60,60,{CAPTION_MARGIN_V},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events = []
+    for i in range(0, len(words), words_per_chunk):
+        chunk = words[i:i + words_per_chunk]
+        for active_idx, cur_word in enumerate(chunk):
+            st = cur_word["start"]
+            en = chunk[active_idx + 1]["start"] if active_idx + 1 < len(chunk) else cur_word["end"]
+            if en <= st:
+                en = st + 0.15
+
+            rendered = []
+            for j, w in enumerate(chunk):
+                if j == active_idx:
+                    rendered.append(
+                        f"{{\\c{active_hex}\\fscx108\\fscy108}}{w['text']}{{\\c{white_hex}\\fscx100\\fscy100}}"
+                    )
+                else:
+                    rendered.append(w["text"])
+
+            events.append(
+                f"Dialogue: 0,{fmt_ass_time(st)},{fmt_ass_time(en)},Viral,,0,0,0,,{' '.join(rendered)}"
+            )
+
+    ass_path = WORK_DIR / "viral_captions.ass"
+    ass_path.write_text(ass_header + "\n".join(events) + "\n", encoding="utf-8")
+
+    vf = (
+        f"ass={ass_path.as_posix()}:fontsdir={FONTS_DIR.as_posix()}"
+        if FONTS_DIR.exists()
+        else f"ass={ass_path.as_posix()}"
+    )
+
+    run_cmd([
+        "ffmpeg", "-y", "-i", str(video_path),
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+        str(out_path),
+    ])
+    return out_path
+
+
+# ================= STEP 5: HYBRID VIRAL EDITING PIPELINE =================
+def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Path:
+    start_sec = plan["start_sec"]
+    end_sec = plan["end_sec"]
+    raw_span = end_sec - start_sec
+
+    # 5A. Trim + 3% edge-overscan vertical crop (1080x1920)
+    vertical_clip = WORK_DIR / "step1_vertical.mp4"
+    trim_cmd = [
+        "ffmpeg", "-y",
+        "-ss", sec_to_hhmmss(start_sec),
+        "-to", sec_to_hhmmss(end_sec),
+        "-i", str(raw_video),
+    ]
+    if not has_audio_stream(raw_video):
+        trim_cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", "-shortest"]
+    trim_cmd += [
+        "-vf", "scale=1114:1980:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        str(vertical_clip),
+    ]
+    run_cmd(trim_cmd)
+
+    # 5B. AI watermark detection & blur
+    cleaned_clip = detect_and_blur_watermarks(client, vertical_clip)
+
+    # 5C. 6missedcalls/video-editing-skill for jump cuts + 3-second top hook banner
+    skill_out = WORK_DIR / "step2_skill_edited.mp4"
+    hook_text = (
+        plan.get("hook_text", "W RIZZ OR L RIZZ?")
+        .replace('"', "")
+        .replace("'", "")
+        .replace(":", " ")
+    )
+    hook_color = plan.get("hook_color", "yellow")
+    if hook_color not in ("yellow", "white", "cyan"):
+        hook_color = "yellow"
+
+    edit_cmd = [
+        "bash", str(EDITOR_SCRIPT), str(cleaned_clip),
+        "--jumpcut",
+        "--jumpcut-threshold", "-28",
+        "--jumpcut-duration", "0.45",
+        "--overlay-text", hook_text,
+        "--overlay-start", "00:00:00",
+        "--overlay-end", "00:00:03",
+        "--overlay-position", "top",
+        "--overlay-fontsize", "56",
+        "--overlay-color", hook_color,
+        "--output", str(skill_out),
+    ]
+    res = run_cmd(edit_cmd, check=False)
+    if res.returncode != 0 or not skill_out.exists():
+        print(f"[WARN] edit.sh exited with {res.returncode}: {res.stderr[-500:]}\nContinuing with cleaned clip.")
+        shutil.copy(cleaned_clip, skill_out)
+
+    # 5D. Burn custom-sized, word-by-word active-highlighted viral captions
+    captioned_out = WORK_DIR / "step2b_captioned.mp4"
+    highlight = "red" if plan.get("vibe") == "smooth_rizz" else "yellow"
+    skill_out = generate_and_burn_viral_captions(
+        skill_out,
+        captioned_out,
+        font_name=CAPTION_FONT_NAME,
+        font_size=CAPTION_FONT_SIZE,
+        highlight_color=highlight,
+        words_per_chunk=CAPTION_WORDS_PER_CHUNK,
+    )
+
+    # Recalculate punchline timestamp proportionally after jump cuts
+    edited_dur = get_duration(skill_out)
+    ratio = edited_dur / max(raw_span, 1.0)
+    punch_sec = max(2.0, min(edited_dur - 2.0, plan["punchline_offset_sec"] * ratio))
+
+    # 5E. Splice Reaction Meme Cutaway + White Flash + 1.15x Reaction Punch-In Zoom
+    current_video = skill_out
+    meme_name = plan.get("meme_file", "")
+    meme_path = MEMES_DIR / meme_name if meme_name else None
+
+    if meme_path and meme_path.exists():
+        part1 = WORK_DIR / "part1.mp4"
+        meme_norm = WORK_DIR / "meme_norm.mp4"
+        part2 = WORK_DIR / "part2_zoom.mp4"
+        spliced = WORK_DIR / "step3_spliced.mp4"
+
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(current_video),
+            "-t", f"{punch_sec:.2f}",
+            "-vf", f"fade=t=out:st={max(0.0, punch_sec - 0.12):.2f}:d=0.12:color=white,fps=30,setsar=1",
+            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2",
+            str(part1),
+        ])
+
+        meme_cmd = ["ffmpeg", "-y", "-i", str(meme_path)]
+        if not has_audio_stream(meme_path):
+            meme_cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", "-shortest"]
+        meme_cmd += [
+            "-t", "1.8",
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30,setsar=1",
+            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2",
+            str(meme_norm),
+        ]
+        run_cmd(meme_cmd)
+
+        run_cmd([
+            "ffmpeg", "-y", "-ss", f"{punch_sec:.2f}", "-i", str(current_video),
+            "-vf", "scale=1242:2208,crop=1080:1920,fade=t=in:st=0:d=0.12:color=white,fps=30,setsar=1",
+            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2",
+            str(part2),
+        ])
+
+        concat_list = WORK_DIR / "concat.txt"
+        concat_list.write_text(
+            f"file '{part1.resolve()}'\nfile '{meme_norm.resolve()}'\nfile '{part2.resolve()}'\n",
+            encoding="utf-8",
+        )
+        run_cmd([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2",
+            str(spliced),
+        ])
+        current_video = spliced
+
+    # 5F. Mix Dynamic Audio Drop ("Love Me" or matched sound) + Channel Watermark
+    final_output = WORK_DIR / "final_short.mp4"
+    final_dur = min(get_duration(current_video), MAX_SHORT_SECONDS)
+    delay_ms = int(punch_sec * 1000)
+
+    audio_name = plan.get("audio_file", "")
+    audio_path = AUDIO_DIR / audio_name if audio_name else None
+
+    inputs = ["-i", str(current_video)]
+    filter_parts = []
+    v_label = "[0:v]"
+    a_label = "[0:a]"
+    next_idx = 1
+
+    if WATERMARK_IMG.exists():
+        inputs += ["-i", str(WATERMARK_IMG)]
+        wm_idx = next_idx
+        next_idx += 1
+        filter_parts.append(f"[{wm_idx}:v]scale=150:-1,format=rgba,colorchannelmixer=aa=0.82[wm]")
+        filter_parts.append(f"{v_label}[wm]overlay=W-w-30:120[vout]")
+        v_label = "[vout]"
+
+    if audio_path and audio_path.exists():
+        inputs += ["-i", str(audio_path)]
+        aud_idx = next_idx
+        next_idx += 1
+        remaining = max(1.0, final_dur - punch_sec)
+        filter_parts.append(
+            f"[{aud_idx}:a]atrim=0:{remaining:.2f},afade=t=in:st=0:d=0.20,"
+            f"volume=0.42,adelay={delay_ms}|{delay_ms}[drop]"
+        )
+        filter_parts.append("[0:a]volume=0.95[orig]")
+        filter_parts.append("[orig][drop]amix=inputs=2:duration=first:dropout_transition=2[aout]")
+        a_label = "[aout]"
+
+    if filter_parts:
+        run_cmd([
+            "ffmpeg", "-y", *inputs,
+            "-t", f"{MAX_SHORT_SECONDS:.2f}",
+            "-filter_complex", ";".join(filter_parts),
+            "-map", v_label, "-map", a_label,
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            str(final_output),
+        ])
+    else:
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(current_video),
+            "-t", f"{MAX_SHORT_SECONDS:.2f}",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            str(final_output),
+        ])
+
+    return final_output
+
+
+# ================= STEP 6: YOUTUBE SCHEDULED UPLOAD =================
+def upload_to_youtube(video_path: Path, plan: dict, publish_at_iso: str) -> str:
+    creds = Credentials(
+        token=None,
+        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=os.environ["YOUTUBE_CLIENT_ID"],
+        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+
+    body = {
+        "snippet": {
+            "title": plan["title"][:95],
+            "description": plan["caption"],
+            "tags": plan.get("tags", ["rizz", "shorts", "publicinterview"])[:20],
+            "categoryId": "23",  # Comedy
+        },
+        "status": {
+            "privacyStatus": "private",
+            "publishAt": publish_at_iso,
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+
+    media = MediaFileUpload(str(video_path), mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+
+    response = None
+    while response is None:
+        status, response = request.next_chunk()
+        if status:
+            print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%")
+
+    print(f"[YouTube] Scheduled Video ID {response['id']} for {publish_at_iso}")
+    return response["id"]
+
+
+# ================= STEP 7: INSTAGRAM REELS AUTO-UPLOAD =================
+def check_instagram_token_expiry(access_token: str):
+    try:
+        res = requests.get(
+            f"https://graph.facebook.com/{IG_API_VERSION}/debug_token",
+            params={"input_token": access_token, "access_token": access_token},
+            timeout=15,
+        ).json()
+        exp = res.get("data", {}).get("expires_at", 0)
+        if exp:
+            days_left = (exp - time.time()) / 86400
+            print(f"[Instagram] Token expires in {days_left:.1f} days.")
+            if days_left < 7:
+                print("[ALERT] Refresh your INSTAGRAM_ACCESS_TOKEN soon (<7 days left)!")
+    except Exception:
+        pass
+
+
+def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
+    access_token = os.environ["INSTAGRAM_ACCESS_TOKEN"]
+    ig_user_id = os.environ["INSTAGRAM_ACCOUNT_ID"]
+
+    check_instagram_token_expiry(access_token)
+
+    init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
+    init_res = requests.post(
+        init_url,
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": access_token,
+        },
+        timeout=30,
+    ).json()
+
+    if "id" not in init_res:
+        raise RuntimeError(f"Instagram container init failed: {init_res}")
+
+    container_id = init_res["id"]
+    upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{container_id}"
+
+    file_size = video_path.stat().st_size
+    headers = {
+        "Authorization": f"OAuth {access_token}",
+        "offset": "0",
+        "file_size": str(file_size),
+    }
+    with open(video_path, "rb") as f:
+        up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
+    print(f"[Instagram] Upload result: {up_res}")
+
+    status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
+    for _ in range(36):
+        st = requests.get(
+            status_url,
+            params={"fields": "status_code,status", "access_token": access_token},
+            timeout=15,
+        ).json()
+        code = st.get("status_code")
+        print(f"[Instagram] Processing status: {code}")
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram processing failed: {st}")
+        time.sleep(10)
+    else:
+        raise TimeoutError("Instagram Reel processing timed out.")
+
+    pub_res = requests.post(
+        f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media_publish",
+        data={"creation_id": container_id, "access_token": access_token},
+        timeout=30,
+    ).json()
+
+    if "id" not in pub_res:
+        raise RuntimeError(f"Instagram publish failed: {pub_res}")
+
+    print(f"[Instagram] Published Reel ID: {pub_res['id']}")
+    return pub_res["id"]
+
+
+# ================= MAIN ORCHESTRATOR =================
+def main():
+    if WORK_DIR.exists():
+        shutil.rmtree(WORK_DIR)
+    WORK_DIR.mkdir(parents=True)
+
+    cookies_arg = setup_cookies_arg()
+    history = load_history()
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+    source = pick_next_source(history, cookies_arg)
+    print(f"[Pipeline] Source picked: {source['title']} | {source['url']}")
+
+    raw_video = WORK_DIR / "raw_source.mp4"
+    run_cmd([
+        "yt-dlp", *cookies_arg,
+        "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "--merge-output-format", "mp4",
+        "-o", str(raw_video),
+        source["url"],
+    ])
+
+    duration = get_duration(raw_video)
+    transcript = fetch_transcript_text(source, raw_video)
+    plan = analyze_viral_moment(
+        client,
+        transcript,
+        duration,
+        source["used_ranges"],
+        history["recent_memes"],
+        history["recent_audio"],
+    )
+    print(f"[Gemini Plan]\n{json.dumps(plan, indent=2)}")
+
+    final_short = build_edited_short(client, raw_video, plan)
+
+    publish_dt = datetime.now(timezone.utc) + timedelta(minutes=SCHEDULE_OFFSET_MINUTES)
+    publish_iso = publish_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    yt_id, ig_id = None, None
+    errors = []
+
+    try:
+        yt_id = upload_to_youtube(final_short, plan, publish_iso)
+    except Exception as e:
+        errors.append(f"YouTube upload failed: {e}")
+        print(f"[ERROR] {errors[-1]}")
+
+    try:
+        ig_id = upload_to_instagram_reels(final_short, plan["caption"])
+    except Exception as e:
+        errors.append(f"Instagram upload failed: {e}")
+        print(f"[ERROR] {errors[-1]}")
+
+    if yt_id or ig_id:
+        history["clips"].setdefault(source["uid"], []).append({
+            "start": plan["start_sec"],
+            "end": plan["end_sec"],
+            "meme": plan.get("meme_file"),
+            "audio": plan.get("audio_file"),
+            "yt_id": yt_id,
+            "ig_id": ig_id,
+            "posted_utc": datetime.now(timezone.utc).isoformat(),
+        })
+        if plan.get("meme_file"):
+            history["recent_memes"].append(plan["meme_file"])
+        if plan.get("audio_file"):
+            history["recent_audio"].append(plan["audio_file"])
+        save_history(history)
+
+    if errors:
+        raise RuntimeError(" | ".join(errors))
+
+    print("[Pipeline] Both YouTube Short and Instagram Reel completed cleanly!")
+
+
+if __name__ == "__main__":
+    main()
