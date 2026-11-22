@@ -30,6 +30,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg fontconfig
 
+      - name: Setup Deno (Required for yt-dlp YouTube JS extraction)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Install Viral Caption Font (Montserrat ExtraBold)
         run: |
           mkdir -p assets/fonts ~/.local/share/fonts
