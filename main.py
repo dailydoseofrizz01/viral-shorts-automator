@@ -378,16 +378,9 @@ Return {"watermarks": []} if no watermarks or creator handles are visible.
 
     boxes_px = []
     try:
-        res = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[*parts, vision_prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-        )
-      wm_data = gemini_generate_json(client, [*parts, vision_prompt], temperature=0.1)
+        wm_data = gemini_generate_json(client, [*parts, vision_prompt], temperature=0.1)
         for item in wm_data.get("watermarks", [])[:5]:
+            
             b = item.get("box_2d", [])
             if len(b) != 4:
                 continue
