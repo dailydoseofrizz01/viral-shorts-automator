@@ -18,13 +18,13 @@ from googleapiclient.http import MediaFileUpload
 from youtube_transcript_api import YouTubeTranscriptApi
 
 # ================= CONFIGURATION =================
-GEMINI_MODEL = [
+GEMINI_MODELS = [
     os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     "gemini-3.6-flash",
     "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
 ]
-IG_API_VERSION = os.getenv("IG_API_VERSION", "v26.0")
+IG_API_VERSION = os.getenv("IG_API_VERSION", "v27.0")
 SCHEDULE_OFFSET_MINUTES = int(os.getenv("SCHEDULE_OFFSET_MINUTES", "10"))
 MAX_SHORT_SECONDS = 58.0  # Keep strictly under 60s for Shorts & Reels
 
@@ -48,10 +48,10 @@ COOKIES_FILE = WORK_DIR / "cookies.txt"
 
 # ================= UTILITIES =================
 def run_cmd(cmd, check=True):
-    print(f"[CMD] {' '.join(map(str, cmd))}")
+    print(f"[CMD] {' '.join(map(str, cmd))}", flush=True)
     res = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if check and res.returncode != 0:
-        print(f"[STDERR]\n{res.stderr[-2000:]}")
+        print(f"[STDERR]\n{res.stderr[-2000:]}", flush=True)
         raise subprocess.CalledProcessError(res.returncode, cmd, res.stdout, res.stderr)
     return res
 
@@ -111,7 +111,7 @@ def save_history(history: dict):
 
 
 def setup_cookies_arg() -> list:
-    """Writes optional Netscape cookies secret (plain or base64) for IG/TikTok/restricted YT downloads."""
+    """Writes optional Netscape cookies secret (plain or base64) for yt-dlp."""
     raw = os.getenv("YTDLP_COOKIES", "").strip()
     if not raw:
         return []
@@ -123,11 +123,12 @@ def setup_cookies_arg() -> list:
             COOKIES_FILE.write_text(raw, encoding="utf-8")
         return ["--cookies", str(COOKIES_FILE)]
     except Exception as e:
-        print(f"[WARN] Could not parse YTDLP_COOKIES: {e}")
+        print(f"[WARN] Could not parse YTDLP_COOKIES: {e}", flush=True)
         return []
 
+
 def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.7) -> dict:
-    """Retries on 503/429 high-demand spikes and fails over across Gemini Flash models."""
+    """Retries on 503/429 spikes and fails over cleanly across Gemini Flash models."""
     last_err = None
     for model_name in dict.fromkeys(GEMINI_MODELS):
         for attempt in range(1, 4):
@@ -140,18 +141,19 @@ def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.
                         temperature=temperature,
                     ),
                 )
-                print(f"[Gemini] Success using {model_name}")
+                print(f"[Gemini] Success using {model_name}", flush=True)
                 return json.loads(res.text)
             except Exception as e:
                 last_err = e
                 msg = str(e)
                 retryable = any(k in msg for k in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded"))
-                print(f"[WARN] {model_name} attempt {attempt}/3 failed: {msg[:180]}")
+                print(f"[WARN] {model_name} attempt {attempt}/3 failed: {msg[:180]}", flush=True)
                 if retryable:
                     time.sleep(attempt * 5)
                 else:
                     break
     raise RuntimeError(f"All Gemini fallback models failed. Last error: {last_err}")
+
 
 # ================= STEP 1: DISCOVER & DOWNLOAD SOURCE =================
 def pick_next_source(history: dict, cookies_arg: list) -> dict:
@@ -169,7 +171,7 @@ def pick_next_source(history: dict, cookies_arg: list) -> dict:
             check=False,
         )
         if res.returncode != 0 or not res.stdout.strip():
-            print(f"[WARN] Skipping unreachable source: {entry}")
+            print(f"[WARN] Skipping unreachable source: {entry}", flush=True)
             continue
 
         try:
@@ -211,7 +213,7 @@ def pick_next_source(history: dict, cookies_arg: list) -> dict:
 
 
 def fetch_transcript_text(source: dict, video_path: Path) -> str:
-    """Fetches timestamped transcript via YouTubeTranscriptApi, falling back to local Whisper."""
+    """Fetches timestamped transcript via YouTubeTranscriptApi, falling back cleanly to local Whisper."""
     if source["is_youtube"]:
         try:
             ytt_api = YouTubeTranscriptApi()
@@ -219,8 +221,8 @@ def fetch_transcript_text(source: dict, video_path: Path) -> str:
             lines = [f"[{s.start:.1f}s] {s.text}" for s in fetched]
             if lines:
                 return "\n".join(lines)
-        except Exception as e:
-            print(f"[WARN] YouTube transcript unavailable ({e}). Falling back to Whisper...")
+        except Exception:
+            print("[INFO] YouTube transcript API skipped on cloud IP; transcribing locally with Whisper...", flush=True)
 
     whisper_out = WORK_DIR / "whisper_src"
     whisper_out.mkdir(exist_ok=True)
@@ -299,14 +301,6 @@ TRANSCRIPT:
 {transcript[:18000]}
 """
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.75,
-        ),
-    )
     plan = gemini_generate_json(client, prompt, temperature=0.75)
 
     # Clamp timestamps safely
@@ -380,7 +374,6 @@ Return {"watermarks": []} if no watermarks or creator handles are visible.
     try:
         wm_data = gemini_generate_json(client, [*parts, vision_prompt], temperature=0.1)
         for item in wm_data.get("watermarks", [])[:5]:
-            
             b = item.get("box_2d", [])
             if len(b) != 4:
                 continue
@@ -396,14 +389,14 @@ Return {"watermarks": []} if no watermarks or creator handles are visible.
             if w >= 24 and h >= 24 and (w * h) < (1080 * 1920 * 0.18):
                 boxes_px.append((x1, y1, w, h))
     except Exception as e:
-        print(f"[WARN] Watermark vision check skipped ({e}).")
+        print(f"[WARN] Watermark vision check skipped ({e}).", flush=True)
         return vertical_clip
 
     if not boxes_px:
-        print("[Watermark] No third-party watermarks detected.")
+        print("[Watermark] No third-party watermarks detected.", flush=True)
         return vertical_clip
 
-    print(f"[Watermark] Blurring {len(boxes_px)} detected watermark region(s): {boxes_px}")
+    print(f"[Watermark] Blurring {len(boxes_px)} detected watermark region(s): {boxes_px}", flush=True)
     cleaned_clip = WORK_DIR / "step1b_cleaned.mp4"
 
     n = len(boxes_px)
@@ -588,7 +581,7 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
     ]
     res = run_cmd(edit_cmd, check=False)
     if res.returncode != 0 or not skill_out.exists():
-        print(f"[WARN] edit.sh exited with {res.returncode}: {res.stderr[-500:]}\nContinuing with cleaned clip.")
+        print(f"[WARN] edit.sh exited with {res.returncode}: {res.stderr[-500:]}\nContinuing with cleaned clip.", flush=True)
         shutil.copy(cleaned_clip, skill_out)
 
     # 5D. Burn custom-sized, word-by-word active-highlighted viral captions
@@ -751,9 +744,9 @@ def upload_to_youtube(video_path: Path, plan: dict, publish_at_iso: str) -> str:
     while response is None:
         status, response = request.next_chunk()
         if status:
-            print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%")
+            print(f"[YouTube] Upload progress: {int(status.progress() * 100)}%", flush=True)
 
-    print(f"[YouTube] Scheduled Video ID {response['id']} for {publish_at_iso}")
+    print(f"[YouTube] Scheduled Video ID {response['id']} for {publish_at_iso}", flush=True)
     return response["id"]
 
 
@@ -768,9 +761,9 @@ def check_instagram_token_expiry(access_token: str):
         exp = res.get("data", {}).get("expires_at", 0)
         if exp:
             days_left = (exp - time.time()) / 86400
-            print(f"[Instagram] Token expires in {days_left:.1f} days.")
+            print(f"[Instagram] Token expires in {days_left:.1f} days.", flush=True)
             if days_left < 7:
-                print("[ALERT] Refresh your INSTAGRAM_ACCESS_TOKEN soon (<7 days left)!")
+                print("[ALERT] Refresh your INSTAGRAM_ACCESS_TOKEN soon (<7 days left)!", flush=True)
     except Exception:
         pass
 
@@ -808,7 +801,7 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
     }
     with open(video_path, "rb") as f:
         up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
-    print(f"[Instagram] Upload result: {up_res}")
+    print(f"[Instagram] Upload result: {up_res}", flush=True)
 
     status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
     for _ in range(36):
@@ -818,7 +811,7 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
             timeout=15,
         ).json()
         code = st.get("status_code")
-        print(f"[Instagram] Processing status: {code}")
+        print(f"[Instagram] Processing status: {code}", flush=True)
         if code == "FINISHED":
             break
         if code in ("ERROR", "EXPIRED"):
@@ -836,7 +829,7 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
     if "id" not in pub_res:
         raise RuntimeError(f"Instagram publish failed: {pub_res}")
 
-    print(f"[Instagram] Published Reel ID: {pub_res['id']}")
+    print(f"[Instagram] Published Reel ID: {pub_res['id']}", flush=True)
     return pub_res["id"]
 
 
@@ -851,7 +844,7 @@ def main():
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
     source = pick_next_source(history, cookies_arg)
-    print(f"[Pipeline] Source picked: {source['title']} | {source['url']}")
+    print(f"[Pipeline] Source picked: {source['title']} | {source['url']}", flush=True)
 
     raw_video = WORK_DIR / "raw_source.mp4"
     run_cmd([
@@ -872,7 +865,7 @@ def main():
         history["recent_memes"],
         history["recent_audio"],
     )
-    print(f"[Gemini Plan]\n{json.dumps(plan, indent=2)}")
+    print(f"[Gemini Plan]\n{json.dumps(plan, indent=2)}", flush=True)
 
     final_short = build_edited_short(client, raw_video, plan)
 
@@ -886,13 +879,13 @@ def main():
         yt_id = upload_to_youtube(final_short, plan, publish_iso)
     except Exception as e:
         errors.append(f"YouTube upload failed: {e}")
-        print(f"[ERROR] {errors[-1]}")
+        print(f"[ERROR] {errors[-1]}", flush=True)
 
     try:
         ig_id = upload_to_instagram_reels(final_short, plan["caption"])
     except Exception as e:
         errors.append(f"Instagram upload failed: {e}")
-        print(f"[ERROR] {errors[-1]}")
+        print(f"[ERROR] {errors[-1]}", flush=True)
 
     if yt_id or ig_id:
         history["clips"].setdefault(source["uid"], []).append({
@@ -913,7 +906,7 @@ def main():
     if errors:
         raise RuntimeError(" | ".join(errors))
 
-    print("[Pipeline] Both YouTube Short and Instagram Reel completed cleanly!")
+    print("[Pipeline] Both YouTube Short and Instagram Reel completed cleanly!", flush=True)
 
 
 if __name__ == "__main__":
