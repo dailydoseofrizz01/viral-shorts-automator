@@ -18,7 +18,12 @@ from googleapiclient.http import MediaFileUpload
 from youtube_transcript_api import YouTubeTranscriptApi
 
 # ================= CONFIGURATION =================
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = [
+    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
 IG_API_VERSION = os.getenv("IG_API_VERSION", "v26.0")
 SCHEDULE_OFFSET_MINUTES = int(os.getenv("SCHEDULE_OFFSET_MINUTES", "10"))
 MAX_SHORT_SECONDS = 58.0  # Keep strictly under 60s for Shorts & Reels
@@ -121,6 +126,32 @@ def setup_cookies_arg() -> list:
         print(f"[WARN] Could not parse YTDLP_COOKIES: {e}")
         return []
 
+def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.7) -> dict:
+    """Retries on 503/429 high-demand spikes and fails over across Gemini Flash models."""
+    last_err = None
+    for model_name in dict.fromkeys(GEMINI_MODELS):
+        for attempt in range(1, 4):
+            try:
+                res = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=temperature,
+                    ),
+                )
+                print(f"[Gemini] Success using {model_name}")
+                return json.loads(res.text)
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                retryable = any(k in msg for k in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "overloaded"))
+                print(f"[WARN] {model_name} attempt {attempt}/3 failed: {msg[:180]}")
+                if retryable:
+                    time.sleep(attempt * 5)
+                else:
+                    break
+    raise RuntimeError(f"All Gemini fallback models failed. Last error: {last_err}")
 
 # ================= STEP 1: DISCOVER & DOWNLOAD SOURCE =================
 def pick_next_source(history: dict, cookies_arg: list) -> dict:
@@ -276,7 +307,7 @@ TRANSCRIPT:
             temperature=0.75,
         ),
     )
-    plan = json.loads(response.text)
+    plan = gemini_generate_json(client, prompt, temperature=0.75)
 
     # Clamp timestamps safely
     start = max(0.0, float(plan.get("start_sec", 0.0)))
@@ -355,7 +386,7 @@ Return {"watermarks": []} if no watermarks or creator handles are visible.
                 temperature=0.1,
             ),
         )
-        wm_data = json.loads(res.text)
+      wm_data = gemini_generate_json(client, [*parts, vision_prompt], temperature=0.1)
         for item in wm_data.get("watermarks", [])[:5]:
             b = item.get("box_2d", [])
             if len(b) != 4:
