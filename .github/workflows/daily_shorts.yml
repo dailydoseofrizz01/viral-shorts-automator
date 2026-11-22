@@ -1,0 +1,77 @@
+name: Daily Viral Rizz Automator (6x/Day)
+
+on:
+  schedule:
+    # 6 clips/day at equal 4-hour intervals:
+    # 00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC
+    # (05:30, 09:30, 13:30, 17:30, 21:30, 01:30 IST)
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  clip-edit-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Clone 6missedcalls/video-editing-skill
+        run: |
+          git clone https://github.com/6missedcalls/video-editing-skill.git editor_tool
+          chmod +x editor_tool/scripts/*.sh
+
+      - name: Install FFmpeg & Fontconfig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fontconfig
+
+      - name: Install Viral Caption Font (Montserrat ExtraBold)
+        run: |
+          mkdir -p assets/fonts ~/.local/share/fonts
+          curl -sL "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf" \
+            -o assets/fonts/Montserrat-ExtraBold.ttf
+          cp assets/fonts/Montserrat-ExtraBold.ttf ~/.local/share/fonts/
+          fc-cache -f
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache Pip & Whisper Models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/whisper
+          key: ${{ runner.os }}-rizz-deps-v1
+
+      - name: Install Python Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Automated Clipping, Captions, Watermark Blur & Upload
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          INSTAGRAM_ACCESS_TOKEN: ${{ secrets.INSTAGRAM_ACCESS_TOKEN }}
+          INSTAGRAM_ACCOUNT_ID: ${{ secrets.INSTAGRAM_ACCOUNT_ID }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+        run: python main.py
+
+      - name: Save Posted History
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add posted_history.json
+          git diff --staged --quiet || git commit -m "chore: log posted clip"
+          git push
