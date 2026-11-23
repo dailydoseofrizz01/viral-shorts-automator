@@ -156,18 +156,20 @@ def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.
 
 
 # ================= STEP 1: DISCOVER & DOWNLOAD SOURCE =================
-def pick_next_source(history: dict, cookies_arg: list) -> dict:
-    """Picks an unposted long-form video, Short, Reel, or search result from sources.txt."""
+def get_candidate_sources(history: dict, limit: int = 8) -> list:
+    """Collects unposted candidate videos from sources.txt without burning cookies on search."""
     lines = [
         l.strip() for l in SOURCES_FILE.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.strip().startswith("#")
     ]
     random.shuffle(lines)
     clips_log = history["clips"]
+    selected = []
+    seen_uids = set()
 
     for entry in lines:
         res = run_cmd(
-            ["yt-dlp", *cookies_arg, "--flat-playlist", "--dump-single-json", "--no-warnings", entry],
+            ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", entry],
             check=False,
         )
         if res.returncode != 0 or not res.stdout.strip():
@@ -193,13 +195,16 @@ def pick_next_source(history: dict, cookies_arg: list) -> dict:
                 url = f"https://www.youtube.com/watch?v={raw_id}"
 
             uid = f"{extractor}_{raw_id}"
+            if uid in seen_uids:
+                continue
+
             duration = item.get("duration") or 0
             prev_clips = clips_log.get(uid, [])
-
-            # Up to 3 distinct clips from long-form videos (>= 3 min), 1 from Shorts/Reels
             max_uses = 3 if duration >= 180 else 1
+
             if len(prev_clips) < max_uses:
-                return {
+                seen_uids.add(uid)
+                selected.append({
                     "uid": uid,
                     "raw_id": raw_id,
                     "is_youtube": "youtube" in extractor or "youtu.be" in url or "youtube.com" in url,
@@ -207,9 +212,42 @@ def pick_next_source(history: dict, cookies_arg: list) -> dict:
                     "title": item.get("title") or "Public Rizz Moment",
                     "duration": duration,
                     "used_ranges": prev_clips,
-                }
+                })
+                if len(selected) >= limit:
+                    return selected
 
-    raise RuntimeError("No unposted videos left in sources.txt. Add more links or search queries!")
+    if not selected:
+        raise RuntimeError("No unposted videos left in sources.txt. Add more links or search queries!")
+    return selected
+
+
+def download_first_working_source(candidates: list, cookies_arg: list, out_path: Path) -> dict:
+    """Tries multiple candidates and download strategies (cookies -> alternate client -> guest)."""
+    fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+    strategies = []
+    if cookies_arg:
+        strategies.append(("cookies+default", [*cookies_arg, "--force-ipv4", "--sleep-requests", "1.5"]))
+        strategies.append(("cookies+tv_web", [*cookies_arg, "--force-ipv4", "--extractor-args", "youtube:player_client=tv_downgraded,web_creator"]))
+    strategies.append(("guest_fallback", ["--force-ipv4", "--sleep-requests", "1.5"]))
+
+    for source in candidates:
+        print(f"[Pipeline] Trying source: {source['title']} | {source['url']}", flush=True)
+        for label, extra_args in strategies:
+            if out_path.exists():
+                out_path.unlink()
+            res = run_cmd([
+                "yt-dlp", *extra_args,
+                "-f", fmt,
+                "--merge-output-format", "mp4",
+                "-o", str(out_path),
+                source["url"],
+            ], check=False)
+            if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 100_000:
+                print(f"[Pipeline] Downloaded cleanly via {label}", flush=True)
+                return source
+            print(f"[WARN] {label} failed for {source['raw_id']}: {res.stderr.strip().splitlines()[-1] if res.stderr.strip() else res.returncode}", flush=True)
+
+    raise RuntimeError("All candidate downloads failed. Refresh YTDLP_COOKIES with a fresh burner account.")
 
 
 def fetch_transcript_text(source: dict, video_path: Path) -> str:
@@ -843,17 +881,9 @@ def main():
     history = load_history()
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-    source = pick_next_source(history, cookies_arg)
-    print(f"[Pipeline] Source picked: {source['title']} | {source['url']}", flush=True)
-
+    candidates = get_candidate_sources(history, limit=6)
     raw_video = WORK_DIR / "raw_source.mp4"
-    run_cmd([
-        "yt-dlp", *cookies_arg,
-        "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "--merge-output-format", "mp4",
-        "-o", str(raw_video),
-        source["url"],
-    ])
+    source = download_first_working_source(candidates, cookies_arg, raw_video)
 
     duration = get_duration(raw_video)
     transcript = fetch_transcript_text(source, raw_video)
