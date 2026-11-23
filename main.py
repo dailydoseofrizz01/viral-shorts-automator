@@ -28,6 +28,13 @@ IG_API_VERSION = os.getenv("IG_API_VERSION", "v27.0")
 SCHEDULE_OFFSET_MINUTES = int(os.getenv("SCHEDULE_OFFSET_MINUTES", "10"))
 MAX_SHORT_SECONDS = 58.0  # Keep strictly under 60s for Shorts & Reels
 
+# Strict Viral Content Filters
+MIN_SOURCE_DURATION_SEC = 18        # Skip tiny bumpers/memes
+MAX_SOURCE_DURATION_SEC = 720       # Cap at 12 minutes (no 1-hr podcasts/streams)
+MIN_VIEW_COUNT = 50_000             # Only pick proven viral videos
+PLAYLIST_SCAN_LIMIT = 40            # Check latest 40 videos per channel/playlist
+MAX_CANDIDATE_ATTEMPTS = 5          # Max videos to test per run before stopping
+
 # Viral Caption Styling (1080x1920 vertical canvas)
 CAPTION_FONT_NAME = "Montserrat ExtraBold"
 CAPTION_FONT_SIZE = 92
@@ -98,15 +105,17 @@ def load_history() -> dict:
         data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("clips", {})
+            data.setdefault("rejected", [])
             data.setdefault("recent_memes", [])
             data.setdefault("recent_audio", [])
             return data
-    return {"clips": {}, "recent_memes": [], "recent_audio": []}
+    return {"clips": {}, "rejected": [], "recent_memes": [], "recent_audio": []}
 
 
 def save_history(history: dict):
     history["recent_memes"] = history.get("recent_memes", [])[-6:]
     history["recent_audio"] = history.get("recent_audio", [])[-6:]
+    history["rejected"] = list(dict.fromkeys(history.get("rejected", [])))[-500:]
     HISTORY_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
 
@@ -155,23 +164,31 @@ def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.
     raise RuntimeError(f"All Gemini fallback models failed. Last error: {last_err}")
 
 
-# ================= STEP 1: DISCOVER & DOWNLOAD SOURCE =================
-def get_candidate_sources(history: dict, limit: int = 8) -> list:
-    """Collects unposted candidate videos from sources.txt without burning cookies on search."""
+# ================= STEP 1: DISCOVER & DOWNLOAD VIRAL SOURCES =================
+def get_candidate_sources(history: dict, limit: int = 12) -> list:
+    """
+    Collects unposted, high-view, under-12-minute candidate videos from sources.txt
+    without burning cookies on search/listing requests.
+    """
     lines = [
         l.strip() for l in SOURCES_FILE.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.strip().startswith("#")
     ]
     random.shuffle(lines)
     clips_log = history["clips"]
+    rejected_uids = set(history.get("rejected", []))
     selected = []
     seen_uids = set()
 
     for entry in lines:
-        res = run_cmd(
-            ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", entry],
-            check=False,
-        )
+        res = run_cmd([
+            "yt-dlp",
+            "--flat-playlist",
+            "--playlist-end", str(PLAYLIST_SCAN_LIMIT),
+            "--dump-single-json",
+            "--no-warnings",
+            entry,
+        ], check=False)
         if res.returncode != 0 or not res.stdout.strip():
             print(f"[WARN] Skipping unreachable source: {entry}", flush=True)
             continue
@@ -182,11 +199,13 @@ def get_candidate_sources(history: dict, limit: int = 8) -> list:
             continue
 
         candidates = data.get("entries") or [data]
-        random.shuffle(candidates)
+        # Prefer higher-view viral clips while still rotating across top picks
+        candidates = [c for c in candidates if c]
+        candidates.sort(key=lambda x: x.get("view_count") or 0, reverse=True)
+        top_pool = candidates[:20]
+        random.shuffle(top_pool)
 
-        for item in candidates:
-            if not item:
-                continue
+        for item in top_pool:
             url = item.get("webpage_url") or item.get("url") or entry
             extractor = (item.get("extractor_key") or item.get("ie_key") or "web").lower()
             raw_id = item.get("id") or hashlib.md5(url.encode()).hexdigest()[:12]
@@ -195,12 +214,22 @@ def get_candidate_sources(history: dict, limit: int = 8) -> list:
                 url = f"https://www.youtube.com/watch?v={raw_id}"
 
             uid = f"{extractor}_{raw_id}"
-            if uid in seen_uids:
+            if uid in seen_uids or uid in rejected_uids:
                 continue
 
-            duration = item.get("duration") or 0
+            # Filter 1: Duration cap (skip > 12 min podcasts/streams and < 18s clips)
+            duration = item.get("duration")
+            if duration is not None:
+                if duration > MAX_SOURCE_DURATION_SEC or duration < MIN_SOURCE_DURATION_SEC:
+                    continue
+
+            # Filter 2: Minimum view count (only proven viral videos)
+            views = item.get("view_count")
+            if views is not None and views < MIN_VIEW_COUNT:
+                continue
+
             prev_clips = clips_log.get(uid, [])
-            max_uses = 3 if duration >= 180 else 1
+            max_uses = 3 if (duration or 0) >= 180 else 1
 
             if len(prev_clips) < max_uses:
                 seen_uids.add(uid)
@@ -210,44 +239,55 @@ def get_candidate_sources(history: dict, limit: int = 8) -> list:
                     "is_youtube": "youtube" in extractor or "youtu.be" in url or "youtube.com" in url,
                     "url": url,
                     "title": item.get("title") or "Public Rizz Moment",
-                    "duration": duration,
+                    "duration": duration or 0,
+                    "views": views or 0,
                     "used_ranges": prev_clips,
                 })
                 if len(selected) >= limit:
                     return selected
 
     if not selected:
-        raise RuntimeError("No unposted videos left in sources.txt. Add more links or search queries!")
+        raise RuntimeError(
+            "No eligible viral videos (<12 min, 50k+ views, unposted) found in sources.txt. "
+            "Add more street-interview/rizz channel URLs!"
+        )
     return selected
 
 
-def download_first_working_source(candidates: list, cookies_arg: list, out_path: Path) -> dict:
-    """Tries multiple candidates and download strategies (cookies -> alternate client -> guest)."""
+def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> bool:
+    """Tries multiple yt-dlp strategies for a single candidate video."""
     fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
     strategies = []
     if cookies_arg:
         strategies.append(("cookies+default", [*cookies_arg, "--force-ipv4", "--sleep-requests", "1.5"]))
-        strategies.append(("cookies+tv_web", [*cookies_arg, "--force-ipv4", "--extractor-args", "youtube:player_client=tv_downgraded,web_creator"]))
+        strategies.append((
+            "cookies+tv_web",
+            [*cookies_arg, "--force-ipv4", "--extractor-args", "youtube:player_client=tv_downgraded,web_creator"],
+        ))
     strategies.append(("guest_fallback", ["--force-ipv4", "--sleep-requests", "1.5"]))
 
-    for source in candidates:
-        print(f"[Pipeline] Trying source: {source['title']} | {source['url']}", flush=True)
-        for label, extra_args in strategies:
-            if out_path.exists():
-                out_path.unlink()
-            res = run_cmd([
-                "yt-dlp", *extra_args,
-                "-f", fmt,
-                "--merge-output-format", "mp4",
-                "-o", str(out_path),
-                source["url"],
-            ], check=False)
-            if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 100_000:
-                print(f"[Pipeline] Downloaded cleanly via {label}", flush=True)
-                return source
-            print(f"[WARN] {label} failed for {source['raw_id']}: {res.stderr.strip().splitlines()[-1] if res.stderr.strip() else res.returncode}", flush=True)
+    print(
+        f"[Pipeline] Trying source: {source['title']} "
+        f"({source['views']:,} views) | {source['url']}",
+        flush=True,
+    )
+    for label, extra_args in strategies:
+        if out_path.exists():
+            out_path.unlink()
+        res = run_cmd([
+            "yt-dlp", *extra_args,
+            "-f", fmt,
+            "--merge-output-format", "mp4",
+            "-o", str(out_path),
+            source["url"],
+        ], check=False)
+        if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 100_000:
+            print(f"[Pipeline] Downloaded cleanly via {label}", flush=True)
+            return True
+        last_line = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else str(res.returncode)
+        print(f"[WARN] {label} failed for {source['raw_id']}: {last_line}", flush=True)
 
-    raise RuntimeError("All candidate downloads failed. Refresh YTDLP_COOKIES with a fresh burner account.")
+    return False
 
 
 def fetch_transcript_text(source: dict, video_path: Path) -> str:
@@ -263,7 +303,10 @@ def fetch_transcript_text(source: dict, video_path: Path) -> str:
             print("[INFO] YouTube transcript API skipped on cloud IP; transcribing locally with Whisper...", flush=True)
 
     whisper_out = WORK_DIR / "whisper_src"
-    whisper_out.mkdir(exist_ok=True)
+    if whisper_out.exists():
+        shutil.rmtree(whisper_out)
+    whisper_out.mkdir(parents=True)
+
     run_cmd([
         "whisper", str(video_path),
         "--model", "tiny",
@@ -273,24 +316,28 @@ def fetch_transcript_text(source: dict, video_path: Path) -> str:
     ])
     json_files = list(whisper_out.glob("*.json"))
     if not json_files:
-        return "[0.0s] Street interaction clip"
+        return ""
     data = json.loads(json_files[0].read_text(encoding="utf-8"))
     return "\n".join(
         f"[{seg['start']:.1f}s] {seg['text'].strip()}"
         for seg in data.get("segments", [])
-    ) or "[0.0s] Street interaction clip"
+    )
 
 
-# ================= STEP 2: GEMINI VIRAL DIRECTOR =================
+# ================= STEP 2: GEMINI VIRAL DIRECTOR + RELEVANCE GATE =================
 def analyze_viral_moment(
     client: genai.Client,
+    video_title: str,
     transcript: str,
     video_duration: float,
     used_ranges: list,
     recent_memes: list,
     recent_audio: list,
 ) -> dict:
-    """Selects viral timestamps, best-matching meme cutaway, audio drop, hook, and metadata."""
+    """
+    Strictly validates that the clip is genuine public rizz / street interview / flirting content.
+    If valid, returns viral timestamps, best-matching meme cutaway, audio drop, hook, and metadata.
+    """
     available_memes = sorted(p.name for p in MEMES_DIR.glob("*.mp4")) if MEMES_DIR.exists() else []
     available_audio = sorted(
         p.name for p in AUDIO_DIR.iterdir()
@@ -298,9 +345,11 @@ def analyze_viral_moment(
     ) if AUDIO_DIR.exists() else []
 
     prompt = f"""
-You are a viral YouTube Shorts & Instagram Reels editor running the channel "Daily Dose of Rizz" (public rizz, street interviews, pickup lines, funny rejections, and meme edits).
+You are a strict viral YouTube Shorts & Instagram Reels director for the channel "Daily Dose of Rizz".
+Our niche is STRICTLY: public rizz, street interviews, smooth pickup lines, funny public flirting, hilarious rejections, or viral dating reactions.
 
-Analyze this timestamped transcript (total duration: {video_duration:.1f}s).
+Video Title: {video_title}
+Total Duration: {video_duration:.1f}s
 Previously clipped ranges to AVOID: {json.dumps(used_ranges)}
 
 Available local meme cutaways: {json.dumps(available_memes)}
@@ -309,10 +358,20 @@ Recently used memes (AVOID repeating these if others fit): {json.dumps(recent_me
 Available local audio/music drops: {json.dumps(available_audio)}
 Recently used audio (AVOID repeating unless "love_me" is clearly the best fit for a smooth rizz moment): {json.dumps(recent_audio[-2:])}
 
+STEP 1 — STRICT RELEVANCE CHECK:
+Evaluate whether the transcript actually contains a genuine public rizz interaction, pickup line, street interview flirting, or dating reaction.
+Set `"is_valid_rizz": false` and explain why in `"reject_reason"` if the video is:
+- Gaming, music video, vlog, random podcast rambling, tutorial, news, reaction commentary without an actual pickup line/flirting exchange, or mostly silent/unintelligible.
+- Boring, off-topic, or lacking a clear setup + punchline/rizz moment.
+DO NOT force an unrelated video to fit. When in doubt, reject it.
+
+STEP 2 — IF VALID (`"is_valid_rizz": true`):
 Pick the SINGLE most viral, smooth, awkward, or hilarious moment (15 to 42 seconds long; if the video is already <= 42s, tighten around the best part).
 
 Return ONLY valid JSON matching this exact schema:
 {{
+  "is_valid_rizz": true,
+  "reject_reason": "",
   "start_sec": 10.0,
   "end_sec": 35.0,
   "punchline_offset_sec": 15.0,
@@ -326,7 +385,7 @@ Return ONLY valid JSON matching this exact schema:
   "tags": ["rizz", "publicrizz", "publicinterview", "streetinterview", "rizzmemes", "wrizz", "pickuplines", "shorts", "viral"]
 }}
 
-Rules:
+Rules when `is_valid_rizz` is true:
 - `punchline_offset_sec` = seconds AFTER `start_sec` where the smooth rizz line or punchline hits (triggers meme cutaway + audio drop + zoom-in).
 - `vibe` must be one of: "smooth_rizz", "awkward_fail", "shocking_twist".
 - Pick `meme_file` ONLY from Available local meme cutaways (or "" if empty).
@@ -339,7 +398,14 @@ TRANSCRIPT:
 {transcript[:18000]}
 """
 
-    plan = gemini_generate_json(client, prompt, temperature=0.75)
+    plan = gemini_generate_json(client, prompt, temperature=0.55)
+
+    # Reject immediately if Gemini flags it as off-topic
+    if not plan.get("is_valid_rizz", False):
+        return {
+            "is_valid_rizz": False,
+            "reject_reason": plan.get("reject_reason") or "Not genuine public rizz / street interview content",
+        }
 
     # Clamp timestamps safely
     start = max(0.0, float(plan.get("start_sec", 0.0)))
@@ -475,7 +541,9 @@ def generate_and_burn_viral_captions(
     word-by-word active-highlighted ASS captions positioned above Shorts/Reels UI.
     """
     cap_dir = WORK_DIR / "word_caps"
-    cap_dir.mkdir(exist_ok=True)
+    if cap_dir.exists():
+        shutil.rmtree(cap_dir)
+    cap_dir.mkdir(parents=True)
 
     run_cmd([
         "whisper", str(video_path),
@@ -751,12 +819,26 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
 
 # ================= STEP 6: YOUTUBE SCHEDULED UPLOAD =================
 def upload_to_youtube(video_path: Path, plan: dict, publish_at_iso: str) -> str:
+    client_id = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
+    client_secret = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
+    refresh_token = os.getenv("YOUTUBE_REFRESH_TOKEN", "").strip()
+
+    missing = [
+        name for name, val in (
+            ("YOUTUBE_CLIENT_ID", client_id),
+            ("YOUTUBE_CLIENT_SECRET", client_secret),
+            ("YOUTUBE_REFRESH_TOKEN", refresh_token),
+        ) if not val
+    ]
+    if missing:
+        raise ValueError(f"Missing or empty GitHub Secret(s): {', '.join(missing)}")
+
     creds = Credentials(
         token=None,
-        refresh_token=os.environ["YOUTUBE_REFRESH_TOKEN"],
+        refresh_token=refresh_token,
         token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["YOUTUBE_CLIENT_ID"],
-        client_secret=os.environ["YOUTUBE_CLIENT_SECRET"],
+        client_id=client_id,
+        client_secret=client_secret,
         scopes=["https://www.googleapis.com/auth/youtube.upload"],
     )
     youtube = build("youtube", "v3", credentials=creds)
@@ -881,20 +963,59 @@ def main():
     history = load_history()
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-    candidates = get_candidate_sources(history, limit=6)
+    candidates = get_candidate_sources(history, limit=12)
     raw_video = WORK_DIR / "raw_source.mp4"
-    source = download_first_working_source(candidates, cookies_arg, raw_video)
 
-    duration = get_duration(raw_video)
-    transcript = fetch_transcript_text(source, raw_video)
-    plan = analyze_viral_moment(
-        client,
-        transcript,
-        duration,
-        source["used_ranges"],
-        history["recent_memes"],
-        history["recent_audio"],
-    )
+    source, plan = None, None
+    attempts = 0
+
+    for candidate in candidates:
+        if attempts >= MAX_CANDIDATE_ATTEMPTS:
+            break
+        attempts += 1
+
+        if not download_single_source(candidate, cookies_arg, raw_video):
+            continue
+
+        duration = get_duration(raw_video)
+        if duration > MAX_SOURCE_DURATION_SEC or duration < MIN_SOURCE_DURATION_SEC:
+            print(f"[Filter] Rejected {candidate['uid']} (duration {duration:.1f}s outside 18s–12m).", flush=True)
+            history["rejected"].append(candidate["uid"])
+            save_history(history)
+            continue
+
+        transcript = fetch_transcript_text(candidate, raw_video)
+        if len(transcript.strip()) < 30:
+            print(f"[Filter] Rejected {candidate['uid']} (transcript too short / no speech).", flush=True)
+            history["rejected"].append(candidate["uid"])
+            save_history(history)
+            continue
+
+        cand_plan = analyze_viral_moment(
+            client,
+            candidate["title"],
+            transcript,
+            duration,
+            candidate["used_ranges"],
+            history["recent_memes"],
+            history["recent_audio"],
+        )
+
+        if not cand_plan.get("is_valid_rizz", False):
+            print(f"[Gemini Gate] REJECTED '{candidate['title']}': {cand_plan.get('reject_reason')}", flush=True)
+            history["rejected"].append(candidate["uid"])
+            save_history(history)
+            continue
+
+        source, plan = candidate, cand_plan
+        break
+
+    if not source or not plan:
+        raise RuntimeError(
+            "No candidate passed download + duration + Gemini rizz relevance checks. "
+            "Check your sources.txt channels or refresh YTDLP_COOKIES."
+        )
+
     print(f"[Gemini Plan]\n{json.dumps(plan, indent=2)}", flush=True)
 
     final_short = build_edited_short(client, raw_video, plan)
