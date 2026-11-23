@@ -58,7 +58,7 @@ jobs:
 
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade pip
+          pip install --upgrade --pre "yt-dlp[default]"
           pip install -r requirements.txt
 
       - name: Run Automated Clipping, Captions, Watermark Blur & Upload
