@@ -778,8 +778,8 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         inputs += ["-i", str(WATERMARK_IMG)]
         wm_idx = next_idx
         next_idx += 1
-        filter_parts.append(f"[{wm_idx}:v]scale=150:-1,format=rgba,colorchannelmixer=aa=0.82[wm]")
-        filter_parts.append(f"{v_label}[wm]overlay=W-w-30:120[vout]")
+        filter_parts.append(f"[{wm_idx}:v]scale=450:-1,format=rgba,colorchannelmixer=aa=0.95[wm]")
+        ffilter_parts.append(f"{v_label}[wm]overlay=W-w-50:220:eof_action=repeat[vout]")
         v_label = "[vout]"
 
     if audio_path and audio_path.exists():
