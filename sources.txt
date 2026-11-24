@@ -6,4 +6,10 @@ https://www.youtube.com/@TheBurnsTwins/videos
 https://www.youtube.com/@Tomerlawtonc/videos
 https://www.youtube.com/@Tomerlawtonc/shorts
 https://www.youtube.com/@TheBurnsTwins/shorts
+https://www.youtube.com/@TrayLittle/shorts
+https://www.youtube.com/@TrayLittle/videos
+https://www.youtube.com/@ErickRonaldo/videos
+https://www.youtube.com/@Marlon_Moments/videos
+https://www.youtube.com/@TheDailyDropout/shorts
+https://www.youtube.com/@TheDailyDropout/videos
 # Add direct YouTube long-form URLs, YouTube Shorts, or Instagram Reel URLs below (1 per line):
