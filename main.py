@@ -334,8 +334,8 @@ Include only valid `idx` integers from the list above, ordered best-to-worst in 
 def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> str:
     """
     Returns 'ok', 'bot_blocked', or 'failed'.
-    Automatically routes through the local Cloudflare WARP SOCKS5 proxy (if running)
-    and bgutil PO token provider whenever GitHub's Azure IP gets challenged.
+    Prioritizes cookie-free Cloudflare WARP + bgutil PO token / web_safari HLS
+    before falling back to cookies so soft-blocked accounts don't kill the run.
     """
     import socket
 
@@ -348,37 +348,48 @@ def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> s
     except OSError:
         warp_live = False
 
-    warp_arg = ["--proxy", "socks5://127.0.0.1:1080"] if warp_live else []
+    print(
+        f"[Network] Cloudflare WARP proxy: {'ACTIVE (socks5h://127.0.0.1:1080)' if warp_live else 'NOT DETECTED (direct IP)'}",
+        flush=True,
+    )
+
+    warp_arg = ["--proxy", "socks5h://127.0.0.1:1080"] if warp_live else []
     strategies = []
 
-    if warp_live and cookies_arg:
-        strategies.append((
-            "warp+cookies",
-            [*warp_arg, *cookies_arg, "--sleep-requests", "2",
-             "--extractor-args", "youtube:player_client=tv,web"],
-        ))
-    if cookies_arg:
-        strategies.append((
-            "direct+cookies",
-            [*cookies_arg, "--force-ipv4", "--sleep-requests", "2",
-             "--extractor-args", "youtube:player_client=tv,web"],
-        ))
     if warp_live:
         strategies.append((
             "warp+pot_guest",
             [*warp_arg, "--sleep-requests", "2",
-             "--extractor-args", "youtube:player_client=mweb,android_vr"],
+             "--extractor-args", "youtube:player_client=mweb,web_safari,android_vr"],
+        ))
+    if warp_live and cookies_arg:
+        strategies.append((
+            "warp+cookies",
+            [*warp_arg, *cookies_arg, "--sleep-requests", "2",
+             "--extractor-args", "youtube:player_client=web_creator,tv,web"],
         ))
     strategies.append((
         "direct+pot_guest",
         ["--force-ipv4", "--sleep-requests", "2",
-         "--extractor-args", "youtube:player_client=mweb,android_vr"],
+         "--extractor-args", "youtube:player_client=mweb,web_safari,android_vr"],
     ))
+    if cookies_arg:
+        strategies.append((
+            "direct+cookies",
+            [*cookies_arg, "--force-ipv4", "--sleep-requests", "2",
+             "--extractor-args", "youtube:player_client=web_creator,tv,web"],
+        ))
 
     print(
         f"[Pipeline] Trying source: {source['title']} "
         f"({source['views']:,} views) | {source['url']}",
         flush=True,
+    )
+    block_markers = (
+        "confirm you’re not a bot",
+        "confirm you're not a bot",
+        "This content isn’t available",
+        "This content isn't available",
     )
     bot_hits = 0
     for label, extra_args in strategies:
@@ -396,11 +407,10 @@ def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> s
             return "ok"
         stderr_tail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else str(res.returncode)
         print(f"[WARN] {label} failed for {source['raw_id']}: {stderr_tail}", flush=True)
-        if "confirm you’re not a bot" in res.stderr or "confirm you're not a bot" in res.stderr:
+        if any(m in res.stderr for m in block_markers):
             bot_hits += 1
 
     return "bot_blocked" if bot_hits == len(strategies) else "failed"
-
 
 def fetch_transcript_text(source: dict, video_path: Path) -> str:
     """Fetches timestamped transcript via YouTubeTranscriptApi, falling back to Whisper base."""
