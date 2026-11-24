@@ -167,29 +167,32 @@ def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.
 
 
 # ================= STEP 1: DISCOVER, PRE-SCREEN & DOWNLOAD SOURCES =================
-def get_candidate_sources(history: dict, limit: int = 35) -> list:
+def get_candidate_sources(history: dict, limit: int = 20) -> list:
     """
-    Deep-scans all channels/playlists in sources.txt (up to 120 items each),
-    filters out posted/rejected/bad-duration items FIRST, and round-robins across
-    every source so no single channel can hijack or starve a run.
+    Samples 3 random channels per run (up to 60 videos each) with short delays
+    to avoid tripping YouTube's datacenter rate-limits before downloading starts.
     """
     lines = [
         l.strip() for l in SOURCES_FILE.read_text(encoding="utf-8").splitlines()
         if l.strip() and not l.strip().startswith("#")
     ]
     random.shuffle(lines)
+    chosen_lines = lines[:3]
+
     clips_log = history["clips"]
     rejected_uids = set(history.get("rejected", []))
     seen_uids = set()
 
-    primary_buckets = []   # >= MIN_VIEW_COUNT (or unknown view count)
-    fallback_buckets = []  # < MIN_VIEW_COUNT (used only if primary pool runs low)
+    primary_buckets = []
+    fallback_buckets = []
 
-    for entry in lines:
+    for i, entry in enumerate(chosen_lines):
+        if i > 0:
+            time.sleep(random.uniform(2.0, 4.0))
         res = run_cmd([
             "yt-dlp",
             "--flat-playlist",
-            "--playlist-end", str(PLAYLIST_SCAN_LIMIT),
+            "--playlist-end", "60",
             "--dump-single-json",
             "--no-warnings",
             entry,
@@ -249,9 +252,9 @@ def get_candidate_sources(history: dict, limit: int = 35) -> list:
 
         if chan_primary:
             chan_primary.sort(key=lambda x: x["views"], reverse=True)
-            head = chan_primary[:30]
+            head = chan_primary[:20]
             random.shuffle(head)
-            primary_buckets.append(head + chan_primary[30:])
+            primary_buckets.append(head + chan_primary[20:])
 
         if chan_fallback:
             chan_fallback.sort(key=lambda x: x["views"], reverse=True)
@@ -269,17 +272,13 @@ def get_candidate_sources(history: dict, limit: int = 35) -> list:
                 idx += 1
             else:
                 buckets.pop(idx % len(buckets))
-        if buckets is primary_buckets and len(selected) >= 10:
+        if buckets is primary_buckets and len(selected) >= 8:
             break
 
     if not selected:
-        raise RuntimeError(
-            "No eligible unposted videos found across sources.txt. "
-            "Add fresh street-interview/rizz channel URLs!"
-        )
-    print(f"[Discovery] Collected {len(selected)} unposted candidates across {len(lines)} source(s).", flush=True)
+        raise RuntimeError("No eligible unposted videos found in sampled sources.txt channels.")
+    print(f"[Discovery] Collected {len(selected)} unposted candidates from {len(chosen_lines)} channel(s).", flush=True)
     return selected
-
 
 def rank_candidates_by_title(client: genai.Client, candidates: list) -> list:
     """
@@ -332,27 +331,56 @@ Include only valid `idx` integers from the list above, ordered best-to-worst in 
         return candidates
 
 
-def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> bool:
-    """Tries multiple yt-dlp strategies (cookies + bgutil PO token fallbacks)."""
+def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> str:
+    """
+    Returns 'ok', 'bot_blocked', or 'failed'.
+    Automatically routes through the local Cloudflare WARP SOCKS5 proxy (if running)
+    and bgutil PO token provider whenever GitHub's Azure IP gets challenged.
+    """
+    import socket
+
     fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+
+    warp_live = False
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=2):
+            warp_live = True
+    except OSError:
+        warp_live = False
+
+    warp_arg = ["--proxy", "socks5://127.0.0.1:1080"] if warp_live else []
     strategies = []
-    if cookies_arg:
-        strategies.append(("cookies+default", [*cookies_arg, "--force-ipv4", "--sleep-requests", "1.5"]))
+
+    if warp_live and cookies_arg:
         strategies.append((
-            "cookies+tv_web",
-            [*cookies_arg, "--force-ipv4", "--extractor-args", "youtube:player_client=tv_downgraded,web_creator"],
+            "warp+cookies",
+            [*warp_arg, *cookies_arg, "--sleep-requests", "2",
+             "--extractor-args", "youtube:player_client=tv,web"],
+        ))
+    if cookies_arg:
+        strategies.append((
+            "direct+cookies",
+            [*cookies_arg, "--force-ipv4", "--sleep-requests", "2",
+             "--extractor-args", "youtube:player_client=tv,web"],
+        ))
+    if warp_live:
+        strategies.append((
+            "warp+pot_guest",
+            [*warp_arg, "--sleep-requests", "2",
+             "--extractor-args", "youtube:player_client=mweb,android_vr"],
         ))
     strategies.append((
-        "guest_pot_mweb",
-        ["--force-ipv4", "--sleep-requests", "1.5", "--extractor-args", "youtube:player_client=mweb,web_safari"],
+        "direct+pot_guest",
+        ["--force-ipv4", "--sleep-requests", "2",
+         "--extractor-args", "youtube:player_client=mweb,android_vr"],
     ))
-    strategies.append(("guest_default", ["--force-ipv4", "--sleep-requests", "1.5"]))
 
     print(
         f"[Pipeline] Trying source: {source['title']} "
         f"({source['views']:,} views) | {source['url']}",
         flush=True,
     )
+    bot_hits = 0
     for label, extra_args in strategies:
         if out_path.exists():
             out_path.unlink()
@@ -365,11 +393,13 @@ def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> b
         ], check=False)
         if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 100_000:
             print(f"[Pipeline] Downloaded cleanly via {label}", flush=True)
-            return True
-        last_line = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else str(res.returncode)
-        print(f"[WARN] {label} failed for {source['raw_id']}: {last_line}", flush=True)
+            return "ok"
+        stderr_tail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else str(res.returncode)
+        print(f"[WARN] {label} failed for {source['raw_id']}: {stderr_tail}", flush=True)
+        if "confirm you’re not a bot" in res.stderr or "confirm you're not a bot" in res.stderr:
+            bot_hits += 1
 
-    return False
+    return "bot_blocked" if bot_hits == len(strategies) else "failed"
 
 
 def fetch_transcript_text(source: dict, video_path: Path) -> str:
@@ -1058,13 +1088,23 @@ def main():
     best_backup = None  # (score, candidate, plan)
     attempts = 0
 
+    bot_block_streak = 0
     for candidate in candidates:
         if attempts >= MAX_CANDIDATE_ATTEMPTS:
             break
         attempts += 1
 
-        if not download_single_source(candidate, cookies_arg, raw_video):
+        dl_status = download_single_source(candidate, cookies_arg, raw_video)
+        if dl_status == "bot_blocked":
+            bot_block_streak += 1
+            if bot_block_streak >= 2:
+                raise RuntimeError(
+                    "YouTube rejected both WARP and direct cookies. Refresh YTDLP_COOKIES once from an Incognito burner session."
+                )
             continue
+        if dl_status != "ok":
+            continue
+        bot_block_streak = 0
 
         duration = get_duration(raw_video)
         if duration > MAX_SOURCE_DURATION_SEC or duration < MIN_SOURCE_DURATION_SEC:
