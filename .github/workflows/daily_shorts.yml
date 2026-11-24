@@ -38,13 +38,18 @@ jobs:
       - name: Start YouTube PO Token Provider (bgutil) & Cloudflare WARP Proxy
         run: |
           docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
-          docker run --name warp-proxy -d --init -p 127.0.0.1:1080:1080 ghcr.io/kingcc/warproxy:latest || true
-          for i in $(seq 1 15); do
+          docker run --name warp-proxy -d --init \
+            -p 127.0.0.1:1080:1080 \
+            -e WARP_SLEEP=2 \
+            --cap-add NET_ADMIN \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            caomingjun/warp || true
+          for i in $(seq 1 20); do
             if curl -fsS --max-time 4 --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep -Eq "warp=(on|plus)"; then
               echo "[WARP] Cloudflare WARP proxy is UP and routing traffic!"
               break
             fi
-            echo "[WARP] Waiting for WARP tunnel ($i/15)..."
+            echo "[WARP] Waiting for WARP tunnel ($i/20)..."
             sleep 2
           done
           docker logs warp-proxy --tail 20 || true
