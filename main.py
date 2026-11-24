@@ -33,7 +33,7 @@ MIN_SOURCE_DURATION_SEC = 18        # Skip tiny bumpers/memes
 MAX_SOURCE_DURATION_SEC = 720       # Cap at 12 minutes (no 1-hr podcasts/streams)
 MIN_VIEW_COUNT = 50_000             # Only pick proven viral videos
 PLAYLIST_SCAN_LIMIT = 40            # Check latest 40 videos per channel/playlist
-MAX_CANDIDATE_ATTEMPTS = 5          # Max videos to test per run before stopping
+MAX_CANDIDATE_ATTEMPTS = 10          # Max videos to test per run before stopping
 
 # Viral Caption Styling (1080x1920 vertical canvas)
 CAPTION_FONT_NAME = "Montserrat ExtraBold"
@@ -167,8 +167,8 @@ def gemini_generate_json(client: genai.Client, contents, temperature: float = 0.
 # ================= STEP 1: DISCOVER & DOWNLOAD VIRAL SOURCES =================
 def get_candidate_sources(history: dict, limit: int = 12) -> list:
     """
-    Collects unposted, high-view, under-12-minute candidate videos from sources.txt
-    without burning cookies on search/listing requests.
+    Collects unposted, high-view, under-12-minute candidate videos evenly across
+    all channels/playlists in sources.txt without burning cookies on listings.
     """
     lines = [
         l.strip() for l in SOURCES_FILE.read_text(encoding="utf-8").splitlines()
@@ -179,6 +179,7 @@ def get_candidate_sources(history: dict, limit: int = 12) -> list:
     rejected_uids = set(history.get("rejected", []))
     selected = []
     seen_uids = set()
+    per_source_cap = max(2, limit // max(1, len(lines)))
 
     for entry in lines:
         res = run_cmd([
@@ -198,13 +199,12 @@ def get_candidate_sources(history: dict, limit: int = 12) -> list:
         except json.JSONDecodeError:
             continue
 
-        candidates = data.get("entries") or [data]
-        # Prefer higher-view viral clips while still rotating across top picks
-        candidates = [c for c in candidates if c]
+        candidates = [c for c in (data.get("entries") or [data]) if c]
         candidates.sort(key=lambda x: x.get("view_count") or 0, reverse=True)
         top_pool = candidates[:20]
         random.shuffle(top_pool)
 
+        added_from_entry = 0
         for item in top_pool:
             url = item.get("webpage_url") or item.get("url") or entry
             extractor = (item.get("extractor_key") or item.get("ie_key") or "web").lower()
@@ -243,16 +243,20 @@ def get_candidate_sources(history: dict, limit: int = 12) -> list:
                     "views": views or 0,
                     "used_ranges": prev_clips,
                 })
-                if len(selected) >= limit:
-                    return selected
+                added_from_entry += 1
+                if added_from_entry >= per_source_cap or len(selected) >= limit:
+                    break
+
+        if len(selected) >= limit:
+            break
 
     if not selected:
         raise RuntimeError(
             "No eligible viral videos (<12 min, 50k+ views, unposted) found in sources.txt. "
             "Add more street-interview/rizz channel URLs!"
         )
+    random.shuffle(selected)
     return selected
-
 
 def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> bool:
     """Tries multiple yt-dlp strategies for a single candidate video."""
