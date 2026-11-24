@@ -35,10 +35,11 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Start YouTube PO Token Provider (bgutil)
+      - name: Start YouTube PO Token Provider (bgutil) & Cloudflare WARP Proxy
         run: |
           docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
-          sleep 3
+          docker run --name warp-proxy -d --init -p 127.0.0.1:1080:1080 ghcr.io/kingcc/warproxy:latest || true
+          sleep 5
           curl -fsS http://127.0.0.1:4416/ping || true
 
       - name: Install Viral Caption Font (Montserrat ExtraBold)
@@ -64,7 +65,6 @@ jobs:
 
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade pip
           pip install --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider
           pip install -r requirements.txt
 
@@ -78,6 +78,16 @@ jobs:
           INSTAGRAM_ACCOUNT_ID: ${{ secrets.INSTAGRAM_ACCOUNT_ID }}
           YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
         run: python main.py
+
+      - name: Auto-Sync Refreshed YouTube Cookies
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.COOKIE_SYNC_PAT }}
+        run: |
+          if [ -n "$GH_TOKEN" ] && [ -s work_tmp/cookies.txt ] && grep -q "youtube.com" work_tmp/cookies.txt; then
+            gh secret set YTDLP_COOKIES --repo "${{ github.repository }}" < work_tmp/cookies.txt
+            echo "[Cookies] Saved freshly rotated YouTube cookies back to YTDLP_COOKIES."
+          fi
 
       - name: Save Posted History
         if: always()
