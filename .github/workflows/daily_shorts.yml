@@ -39,7 +39,15 @@ jobs:
         run: |
           docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
           docker run --name warp-proxy -d --init -p 127.0.0.1:1080:1080 ghcr.io/kingcc/warproxy:latest || true
-          sleep 5
+          for i in $(seq 1 15); do
+            if curl -fsS --max-time 4 --proxy socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep -Eq "warp=(on|plus)"; then
+              echo "[WARP] Cloudflare WARP proxy is UP and routing traffic!"
+              break
+            fi
+            echo "[WARP] Waiting for WARP tunnel ($i/15)..."
+            sleep 2
+          done
+          docker logs warp-proxy --tail 20 || true
           curl -fsS http://127.0.0.1:4416/ping || true
 
       - name: Install Viral Caption Font (Montserrat ExtraBold)
@@ -65,7 +73,7 @@ jobs:
 
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider
+          pip install --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider pysocks
           pip install -r requirements.txt
 
       - name: Run Automated Clipping, Captions, Watermark Blur & Upload
