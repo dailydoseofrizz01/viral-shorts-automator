@@ -264,7 +264,7 @@ def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> b
             "cookies+tv_web",
             [*cookies_arg, "--force-ipv4", "--extractor-args", "youtube:player_client=tv_downgraded,web_creator"],
         ))
-    strategies.append(("guest_fallback", ["--force-ipv4", "--sleep-requests", "1.5"]))
+    strategies.append(("guest_pot_mweb", ["--force-ipv4", "--sleep-requests", "1.5", "--extractor-args", "youtube:player_client=mweb,web_safari"]))
 
     print(
         f"[Pipeline] Trying source: {source['title']} "
