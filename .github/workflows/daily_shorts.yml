@@ -93,11 +93,11 @@ jobs:
         run: python main.py
 
       - name: Auto-Sync Refreshed YouTube Cookies
-        if: success()
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.COOKIE_SYNC_PAT }}
         run: |
-          if [ -n "$GH_TOKEN" ] && [ -s work_tmp/cookies.txt ] && grep -q "youtube.com" work_tmp/cookies.txt; then
+          if [ -n "$GH_TOKEN" ] && [ -f work_tmp/cookies_ok.flag ] && [ -s work_tmp/cookies.txt ] && grep -q "youtube.com" work_tmp/cookies.txt; then
             gh secret set YTDLP_COOKIES --repo "${{ github.repository }}" < work_tmp/cookies.txt
             echo "[Cookies] Saved freshly rotated YouTube cookies back to YTDLP_COOKIES."
           fi
