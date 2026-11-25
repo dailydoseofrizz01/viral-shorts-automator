@@ -411,6 +411,8 @@ def download_single_source(source: dict, cookies_arg: list, out_path: Path) -> s
         ], check=False)
         if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 100_000:
             print(f"[Pipeline] Downloaded cleanly via {label}", flush=True)
+            if "cookies" in label:
+                (WORK_DIR / "cookies_ok.flag").write_text("ok", encoding="utf-8")
             return "ok"
         stderr_tail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else str(res.returncode)
         print(f"[WARN] {label} failed for {source['raw_id']}: {stderr_tail}", flush=True)
