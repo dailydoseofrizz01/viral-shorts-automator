@@ -1021,72 +1021,85 @@ def check_instagram_token_expiry(access_token: str):
     except Exception:
         pass
 
-
 def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
     access_token = os.environ["INSTAGRAM_ACCESS_TOKEN"]
     ig_user_id = os.environ["INSTAGRAM_ACCOUNT_ID"]
 
     check_instagram_token_expiry(access_token)
 
-    init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
-    init_res = requests.post(
-        init_url,
-        data={
-            "media_type": "REELS",
-            "upload_type": "resumable",
-            "caption": caption,
-            "share_to_feed": "true",
-            "access_token": access_token,
-        },
-        timeout=30,
-    ).json()
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
+            init_res = requests.post(
+                init_url,
+                data={
+                    "media_type": "REELS",
+                    "upload_type": "resumable",
+                    "caption": caption,
+                    "share_to_feed": "true",
+                    "access_token": access_token,
+                },
+                timeout=30,
+            ).json()
 
-    if "id" not in init_res:
-        raise RuntimeError(f"Instagram container init failed: {init_res}")
+            if "id" not in init_res:
+                raise RuntimeError(f"Instagram container init failed: {init_res}")
 
-    container_id = init_res["id"]
-    upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{container_id}"
+            container_id = init_res["id"]
+            upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{container_id}"
 
-    file_size = video_path.stat().st_size
-    headers = {
-        "Authorization": f"OAuth {access_token}",
-        "offset": "0",
-        "file_size": str(file_size),
-    }
-    with open(video_path, "rb") as f:
-        up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
-    print(f"[Instagram] Upload result: {up_res}", flush=True)
+            file_size = video_path.stat().st_size
+            headers = {
+                "Authorization": f"OAuth {access_token}",
+                "offset": "0",
+                "file_size": str(file_size),
+                "Content-Type": "application/octet-stream",
+            }
+            with open(video_path, "rb") as f:
+                up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
+            print(f"[Instagram] Attempt {attempt}/3 upload result: {up_res}", flush=True)
 
-    status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
-    for _ in range(36):
-        st = requests.get(
-            status_url,
-            params={"fields": "status_code,status", "access_token": access_token},
-            timeout=15,
-        ).json()
-        code = st.get("status_code")
-        print(f"[Instagram] Processing status: {code}", flush=True)
-        if code == "FINISHED":
-            break
-        if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram processing failed: {st}")
-        time.sleep(10)
-    else:
-        raise TimeoutError("Instagram Reel processing timed out.")
+            if not up_res.get("success"):
+                raise RuntimeError(f"Instagram binary upload rejected: {up_res}")
 
-    pub_res = requests.post(
-        f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media_publish",
-        data={"creation_id": container_id, "access_token": access_token},
-        timeout=30,
-    ).json()
+            status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
+            for _ in range(36):
+                st = requests.get(
+                    status_url,
+                    params={"fields": "status_code,status", "access_token": access_token},
+                    timeout=15,
+                ).json()
+                code = st.get("status_code")
+                print(f"[Instagram] Processing status: {code}", flush=True)
+                if code == "FINISHED":
+                    break
+                if code in ("ERROR", "EXPIRED"):
+                    raise RuntimeError(f"Instagram processing failed: {st}")
+                time.sleep(10)
+            else:
+                raise TimeoutError("Instagram Reel processing timed out.")
 
-    if "id" not in pub_res:
-        raise RuntimeError(f"Instagram publish failed: {pub_res}")
+            pub_res = requests.post(
+                f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media_publish",
+                data={"creation_id": container_id, "access_token": access_token},
+                timeout=30,
+            ).json()
 
-    print(f"[Instagram] Published Reel ID: {pub_res['id']}", flush=True)
-    return pub_res["id"]
+            if "id" not in pub_res:
+                raise RuntimeError(f"Instagram publish failed: {pub_res}")
 
+            print(f"[Instagram] Published Reel ID: {pub_res['id']}", flush=True)
+            return pub_res["id"]
 
+        except Exception as e:
+            last_err = e
+            print(f"[WARN] Instagram attempt {attempt}/3 failed: {e}", flush=True)
+            if attempt < 3:
+                time.sleep(15)
+
+    raise RuntimeError(str(last_err))
+    
 # ================= MAIN ORCHESTRATOR =================
 def main():
     if WORK_DIR.exists():
