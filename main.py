@@ -863,30 +863,293 @@ def ass_filter_str(ass_path: Path) -> str:
         return f"ass={ass_path.as_posix()}:fontsdir={FONTS_DIR.as_posix()}"
     return f"ass={ass_path.as_posix()}"
 
-
 # ================= STEP 5: HYBRID VIRAL EDITING PIPELINE =================
+def get_video_dimensions(video_path: Path) -> tuple:
+    res = run_cmd([
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "csv=p=0:s=x",
+        str(video_path),
+    ])
+    w_str, h_str = res.stdout.strip().splitlines()[0].split("x")
+    return int(w_str), int(h_str)
+
+
+def detect_dual_window_layout(client: genai.Client, trimmed_raw: Path, width: int, height: int):
+    """
+    Checks ONLY landscape videos for side-by-side two-window video call layouts
+    (Omegle, OmeTV, Monkey, dual webcam split-screen). Returns tight pixel crop
+    boxes for left & right windows (excluding white browser/chat bars), or None
+    for normal street interviews / single-camera clips.
+    """
+    if width <= height:
+        return None
+
+    dur = get_duration(trimmed_raw)
+    sample_times = [max(0.3, dur * p) for p in (0.15, 0.50, 0.82)]
+    parts = []
+
+    for idx, ts in enumerate(sample_times):
+        frame_path = WORK_DIR / f"layout_sample_{idx}.jpg"
+        run_cmd([
+            "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(trimmed_raw),
+            "-frames:v", "1", "-q:v", "3", str(frame_path),
+        ], check=False)
+        if frame_path.exists():
+            parts.append(types.Part.from_bytes(
+                data=frame_path.read_bytes(),
+                mime_type="image/jpeg",
+            ))
+
+    if not parts:
+        return None
+
+    prompt = """
+Inspect these frames from a horizontal video.
+Determine if this source video uses a SIDE-BY-SIDE TWO-WINDOW video call or split-screen layout (such as Omegle, OmeTV, Monkey, FaceTime, or two separate webcam boxes placed left and right).
+Do NOT flag normal single-camera street interviews, podcasts with one camera, or two people standing next to each other in the same room.
+
+If YES (at least one frame clearly shows two side-by-side video windows):
+Return tight bounding boxes for ONLY the actual video feed of the LEFT window and the RIGHT window—EXCLUDE any white browser bars, Omegle logos, chat boxes, or black borders at the top/bottom.
+
+Return ONLY valid JSON:
+{
+  "is_dual_window": true,
+  "left_box": [ymin, xmin, ymax, xmax],
+  "right_box": [ymin, xmin, ymax, xmax]
+}
+Coordinates must be integers on a 0 to 1000 normalized scale.
+If this is NOT a side-by-side two-window video call, return {"is_dual_window": false}.
+"""
+    try:
+        data = gemini_generate_json(client, [*parts, prompt], temperature=0.1)
+        if not data.get("is_dual_window"):
+            return None
+
+        lb = data.get("left_box", [])
+        rb = data.get("right_box", [])
+        if len(lb) != 4 or len(rb) != 4:
+            return None
+
+        ly1, lx1, ly2, lx2 = [int(v) for v in lb]
+        ry1, rx1, ry2, rx2 = [int(v) for v in rb]
+
+        # Sanity-check left/right window geometry (non-overlapping, meaningful size)
+        if (lx2 - lx1) < 250 or (rx2 - rx1) < 250 or (ly2 - ly1) < 350 or (ry2 - ry1) < 350:
+            return None
+        if lx1 >= rx1 or lx2 > rx1 + 60:
+            return None
+
+        def to_px_box(y1, x1, y2, x2):
+            px = max(0, (int(x1 * width / 1000) // 2) * 2)
+            py = max(0, (int(y1 * height / 1000) // 2) * 2)
+            pw = max(64, ((int(x2 * width / 1000) - px) // 2) * 2)
+            ph = max(64, ((int(y2 * height / 1000) - py) // 2) * 2)
+            pw = min(pw, ((width - px) // 2) * 2)
+            ph = min(ph, ((height - py) // 2) * 2)
+            return (px, py, pw, ph)
+
+        layout = {
+            "left_px": to_px_box(ly1, lx1, ly2, lx2),
+            "right_px": to_px_box(ry1, rx1, ry2, rx2),
+            "seam_norm_x": (lx2 + rx1) / 2000.0,
+            "band_norm_y": (max(ly1, ry1) / 1000.0, min(ly2, ry2) / 1000.0),
+        }
+        print(
+            f"[Layout] Detected side-by-side dual-window source! "
+            f"Left={layout['left_px']}, Right={layout['right_px']}",
+            flush=True,
+        )
+        return layout
+    except Exception as e:
+        print(f"[WARN] Dual-window layout check skipped ({e}).", flush=True)
+        return None
+
+
+def detect_split_segments(trimmed_raw: Path, layout: dict, duration: float) -> list:
+    """
+    Distinguishes side-by-side split shots ('split') from brief full-screen single-person
+    zooms ('single') inside dual-window videos so single faces are never sliced in half.
+    """
+    import numpy as np
+
+    probe_w, probe_h, probe_fps = 160, 90, 4
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(trimmed_raw),
+        "-vf", f"fps={probe_fps},scale={probe_w}:{probe_h},format=gray",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    frame_bytes = probe_w * probe_h
+    n_frames = len(res.stdout) // frame_bytes
+    if n_frames < 4:
+        return [("split", 0.0, duration)]
+
+    frames = np.frombuffer(res.stdout[:n_frames * frame_bytes], dtype=np.uint8)
+    frames = frames.reshape((n_frames, probe_h, probe_w)).astype(np.float32)
+
+    seam_x = int(round(layout["seam_norm_x"] * probe_w))
+    y1 = max(2, int(round(layout["band_norm_y"][0] * probe_h)))
+    y2 = min(probe_h - 2, int(round(layout["band_norm_y"][1] * probe_h)))
+    if y2 - y1 < 10:
+        y1, y2 = 10, probe_h - 10
+
+    x_lo = max(2, seam_x - 4)
+    x_hi = min(probe_w - 3, seam_x + 5)
+
+    flags = []
+    for f in frames:
+        band = f[y1:y2, :]
+        col_diffs = np.mean(np.abs(np.diff(band, axis=1)), axis=0)
+        seam_val = float(np.max(col_diffs[x_lo:x_hi]))
+        bg_med = float(np.median(col_diffs[8:probe_w - 9])) + 1.0
+        flags.append(seam_val >= 14.0 and (seam_val / bg_med) >= 2.2)
+
+    # 3-frame majority smoothing to eliminate single-frame flicker
+    smoothed = flags[:]
+    for i in range(1, len(flags) - 1):
+        smoothed[i] = (int(flags[i - 1]) + int(flags[i]) + int(flags[i + 1])) >= 2
+
+    split_ratio = sum(smoothed) / len(smoothed)
+    if split_ratio < 0.20:
+        return [("single", 0.0, duration)]
+    if split_ratio > 0.92:
+        return [("split", 0.0, duration)]
+
+    # Build contiguous segments
+    segs = []
+    cur_mode = "split" if smoothed[0] else "single"
+    seg_start = 0.0
+    for i in range(1, len(smoothed)):
+        mode = "split" if smoothed[i] else "single"
+        if mode != cur_mode:
+            t = i / probe_fps
+            segs.append([cur_mode, seg_start, t])
+            cur_mode = mode
+            seg_start = t
+    segs.append([cur_mode, seg_start, duration])
+
+    # Absorb micro-segments (< 0.5s) into neighbors
+    merged = []
+    for seg in segs:
+        if merged and (seg[2] - seg[1]) < 0.5:
+            merged[-1][2] = seg[2]
+        elif merged and merged[-1][0] == seg[0]:
+            merged[-1][2] = seg[2]
+        else:
+            merged.append(seg)
+
+    return [(m, round(s, 2), round(e, 2)) for m, s, e in merged if (e - s) >= 0.15]
+
+
+def build_vertical_base(client: genai.Client, raw_video: Path, start_sec: float, end_sec: float) -> Path:
+    """
+    Trims raw_video and converts it to 1080x1920 vertical.
+    - Normal street interviews & vertical Shorts: standard 3% edge-overscan crop.
+    - Dual-window Omegle/OmeTV clips: auto-stacks left webcam on top (1080x960)
+      and right webcam on bottom (1080x960), while keeping full-screen zooms intact.
+    """
+    span = max(1.0, end_sec - start_sec)
+    trimmed_raw = WORK_DIR / "step0_trimmed_raw.mp4"
+    trim_cmd = [
+        "ffmpeg", "-y",
+        "-ss", sec_to_hhmmss(start_sec),
+        "-i", str(raw_video),
+        "-t", f"{span:.2f}",
+    ]
+    if not has_audio_stream(raw_video):
+        trim_cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", "-shortest"]
+    trim_cmd += [
+        "-vf", "fps=30,setsar=1",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        str(trimmed_raw),
+    ]
+    run_cmd(trim_cmd)
+
+    vertical_clip = WORK_DIR / "step1_vertical.mp4"
+    width, height = get_video_dimensions(trimmed_raw)
+    layout = detect_dual_window_layout(client, trimmed_raw, width, height)
+
+    if not layout:
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(trimmed_raw),
+            "-vf", "scale=1114:1980:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "copy",
+            str(vertical_clip),
+        ])
+        return vertical_clip
+
+    dur = get_duration(trimmed_raw)
+    segments = detect_split_segments(trimmed_raw, layout, dur)
+    print(f"[Layout] Rendering {len(segments)} adaptive segment(s): {segments}", flush=True)
+
+    lx, ly, lw, lh = layout["left_px"]
+    rx, ry, rw, rh = layout["right_px"]
+    stack_filter = (
+        f"[0:v]split=2[vL][vR];"
+        f"[vL]crop={lw}:{lh}:{lx}:{ly},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[top];"
+        f"[vR]crop={rw}:{rh}:{rx}:{ry},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1[bot];"
+        f"[top][bot]vstack=inputs=2,fps=30,setsar=1[vout]"
+    )
+
+    if len(segments) == 1 and segments[0][0] == "split":
+        run_cmd([
+            "ffmpeg", "-y", "-i", str(trimmed_raw),
+            "-filter_complex", stack_filter,
+            "-map", "[vout]", "-map", "0:a",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "copy",
+            str(vertical_clip),
+        ])
+        return vertical_clip
+
+    seg_files = []
+    for idx, (mode, s_t, e_t) in enumerate(segments):
+        seg_out = WORK_DIR / f"layout_seg_{idx}.mp4"
+        seg_dur = max(0.15, e_t - s_t)
+        if mode == "split":
+            run_cmd([
+                "ffmpeg", "-y", "-ss", f"{s_t:.2f}", "-i", str(trimmed_raw), "-t", f"{seg_dur:.2f}",
+                "-filter_complex", stack_filter,
+                "-map", "[vout]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2",
+                str(seg_out),
+            ])
+        else:
+            run_cmd([
+                "ffmpeg", "-y", "-ss", f"{s_t:.2f}", "-i", str(trimmed_raw), "-t", f"{seg_dur:.2f}",
+                "-vf", "scale=1114:1980:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2",
+                str(seg_out),
+            ])
+        seg_files.append(seg_out)
+
+    seg_concat = WORK_DIR / "layout_concat.txt"
+    seg_concat.write_text(
+        "\n".join(f"file '{p.resolve()}'" for p in seg_files) + "\n",
+        encoding="utf-8",
+    )
+    run_cmd([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(seg_concat),
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2",
+        str(vertical_clip),
+    ])
+    return vertical_clip
+
+
 def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Path:
     start_sec = plan["start_sec"]
     end_sec = plan["end_sec"]
     raw_span = end_sec - start_sec
 
-    # 5A. Trim + 3% edge-overscan vertical crop (1080x1920)
-    vertical_clip = WORK_DIR / "step1_vertical.mp4"
-    trim_cmd = [
-        "ffmpeg", "-y",
-        "-ss", sec_to_hhmmss(start_sec),
-        "-to", sec_to_hhmmss(end_sec),
-        "-i", str(raw_video),
-    ]
-    if not has_audio_stream(raw_video):
-        trim_cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", "-shortest"]
-    trim_cmd += [
-        "-vf", "scale=1114:1980:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2",
-        str(vertical_clip),
-    ]
-    run_cmd(trim_cmd)
+    # 5A. Trim + smart 1080x1920 conversion (auto top/bottom stack ONLY for dual-window videos)
+    vertical_clip = build_vertical_base(client, raw_video, start_sec, end_sec)
 
     # 5B. AI watermark detection & blur
     cleaned_clip = detect_and_blur_watermarks(client, vertical_clip)
@@ -936,7 +1199,7 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
 
     highlight = "red" if plan.get("vibe") == "smooth_rizz" else "yellow"
 
-    # 5E. Splice Meme Cutaway + White Flash + 1.15x Zoom, burning captions AFTER zoom so they never hit the watermark
+    # 5E. Splice Meme Cutaway + White Flash + 1.15x Zoom, burning captions AFTER zoom
     current_video = skill_out
     meme_name = plan.get("meme_file", "")
     meme_path = MEMES_DIR / meme_name if meme_name else None
@@ -980,21 +1243,19 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
 
         concat_entries = [f"file '{part1.resolve()}'", f"file '{meme_norm.resolve()}'"]
 
-        # Only splice part2 if meaningful reaction footage remains after the rizz line finishes
+        # Seek BEFORE -i so timestamps start at 0.0s and part2 captions render cleanly after the meme
         if edited_dur - punch_sec >= 0.6:
             p2_ass = WORK_DIR / "caps_part2.ass"
             p2_has_caps = write_ass_captions(
                 part2_words, p2_ass, highlight_color=highlight, time_offset=punch_sec
             )
-            # Zoom FIRST, then burn captions on the 1080x1920 canvas so they stay cleanly above the watermark
             p2_vf_parts = ["scale=1242:2208,crop=1080:1920"]
             if p2_has_caps:
                 p2_vf_parts.append(ass_filter_str(p2_ass))
             p2_vf_parts.append("fade=t=in:st=0:d=0.12:color=white,fps=30,setsar=1")
 
             run_cmd([
-                "ffmpeg", "-y", "-i", str(current_video),
-                "-ss", f"{punch_sec:.2f}",
+                "ffmpeg", "-y", "-ss", f"{punch_sec:.2f}", "-i", str(current_video),
                 "-vf", ",".join(p2_vf_parts),
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "44100", "-ac", "2",
