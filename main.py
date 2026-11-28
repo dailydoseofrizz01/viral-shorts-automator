@@ -661,20 +661,9 @@ Return {"watermarks": []} if no watermarks or creator handles are visible.
     ])
     return cleaned_clip
 
-
-# ================= STEP 4: WORD-BY-WORD VIRAL CAPTIONS =================
-def generate_and_burn_viral_captions(
-    video_path: Path,
-    out_path: Path,
-    font_name: str = CAPTION_FONT_NAME,
-    font_size: int = CAPTION_FONT_SIZE,
-    highlight_color: str = "red",
-    words_per_chunk: int = CAPTION_WORDS_PER_CHUNK,
-) -> Path:
-    """
-    Transcribes with Whisper word-level timestamps and burns bold, uppercase,
-    word-by-word active-highlighted ASS captions positioned above Shorts/Reels UI.
-    """
+# ================= STEP 4: WORD-BY-WORD VIRAL CAPTIONS & PRECISION TIMING =================
+def extract_word_timeline(video_path: Path) -> list:
+    """Runs Whisper base once with word timestamps and returns word dicts with start/end times."""
     cap_dir = WORK_DIR / "word_caps"
     if cap_dir.exists():
         shutil.rmtree(cap_dir)
@@ -691,24 +680,41 @@ def generate_and_burn_viral_captions(
 
     json_files = list(cap_dir.glob("*.json"))
     if not json_files:
-        shutil.copy(video_path, out_path)
-        return out_path
+        return []
 
     data = json.loads(json_files[0].read_text(encoding="utf-8"))
     words = []
     for seg in data.get("segments", []):
         for w in seg.get("words", []):
-            txt = w.get("word", "").strip()
-            if txt:
+            raw_txt = w.get("word", "").strip()
+            if raw_txt:
                 words.append({
-                    "text": txt.upper().replace("{", "").replace("}", "").replace("\\", ""),
+                    "raw": raw_txt,
+                    "text": raw_txt.upper().replace("{", "").replace("}", "").replace("\\", ""),
                     "start": float(w["start"]),
                     "end": float(w["end"]),
                 })
+    return words
 
-    if not words:
-        shutil.copy(video_path, out_path)
-        return out_path
+
+def write_ass_captions(
+    words: list,
+    ass_path: Path,
+    font_name: str = CAPTION_FONT_NAME,
+    font_size: int = CAPTION_FONT_SIZE,
+    highlight_color: str = "red",
+    words_per_chunk: int = CAPTION_WORDS_PER_CHUNK,
+    time_offset: float = 0.0,
+) -> bool:
+    """Writes an active-highlighted ASS file for a slice of words, shifted by -time_offset."""
+    shifted = []
+    for w in words:
+        st = max(0.0, w["start"] - time_offset)
+        en = max(st + 0.12, w["end"] - time_offset)
+        shifted.append({"text": w["text"], "start": st, "end": en})
+
+    if not shifted:
+        return False
 
     active_hex = "&H002424FF&" if highlight_color == "red" else "&H0000FFFF&"
     white_hex = "&H00FFFFFF&"
@@ -727,8 +733,8 @@ Style: Viral,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    for i in range(0, len(words), words_per_chunk):
-        chunk = words[i:i + words_per_chunk]
+    for i in range(0, len(shifted), words_per_chunk):
+        chunk = shifted[i:i + words_per_chunk]
         for active_idx, cur_word in enumerate(chunk):
             st = cur_word["start"]
             en = chunk[active_idx + 1]["start"] if active_idx + 1 < len(chunk) else cur_word["end"]
@@ -748,23 +754,114 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f"Dialogue: 0,{fmt_ass_time(st)},{fmt_ass_time(en)},Viral,,0,0,0,,{' '.join(rendered)}"
             )
 
-    ass_path = WORK_DIR / "viral_captions.ass"
     ass_path.write_text(ass_header + "\n".join(events) + "\n", encoding="utf-8")
+    return True
 
-    vf = (
-        f"ass={ass_path.as_posix()}:fontsdir={FONTS_DIR.as_posix()}"
-        if FONTS_DIR.exists()
-        else f"ass={ass_path.as_posix()}"
+
+def build_utterances(words: list) -> list:
+    """Groups Whisper words into complete spoken sentences/clauses so edits never cut mid-sentence."""
+    utterances = []
+    cur = []
+    for i, w in enumerate(words):
+        cur.append(w)
+        ends_sentence = w["raw"][-1:] in ".!?"
+        next_gap = (words[i + 1]["start"] - w["end"]) if i + 1 < len(words) else 99.0
+        if ends_sentence or next_gap >= 0.35 or len(cur) >= 14:
+            utterances.append({
+                "id": len(utterances),
+                "start": cur[0]["start"],
+                "end": cur[-1]["end"],
+                "next_start": words[i + 1]["start"] if i + 1 < len(words) else None,
+                "text": " ".join(x["raw"] for x in cur),
+            })
+            cur = []
+    if cur:
+        utterances.append({
+            "id": len(utterances),
+            "start": cur[0]["start"],
+            "end": cur[-1]["end"],
+            "next_start": None,
+            "text": " ".join(x["raw"] for x in cur),
+        })
+    return utterances
+
+
+def find_post_jumpcut_punchline(
+    client: genai.Client,
+    words: list,
+    edited_dur: float,
+    fallback_sec: float,
+    hook_text: str,
+) -> float:
+    """
+    Locks the flash + meme cutaway + audio drop to the exact end of the spoken
+    rizz/flirt punchline sentence, guaranteeing it never interrupts mid-sentence
+    or triggers during early setup/small talk.
+    """
+    utterances = build_utterances(words)
+    if not utterances:
+        return round(max(2.0, min(edited_dur - 0.2, fallback_sec)), 2)
+
+    timeline = "\n".join(
+        f"[{u['id']}] ({u['start']:.2f}s - {u['end']:.2f}s): {u['text']}"
+        for u in utterances
     )
 
-    run_cmd([
-        "ffmpeg", "-y", "-i", str(video_path),
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "copy",
-        str(out_path),
-    ])
-    return out_path
+    prompt = f"""
+You are a precision Shorts editor choosing the EXACT moment to trigger the beat drop (white flash + reaction meme cutaway + "Love Me" music drop) in a public rizz / flirting clip.
+
+Hook Banner: {hook_text}
+Total Edited Clip Duration: {edited_dur:.2f}s
+
+Complete spoken lines AFTER jump cuts:
+{timeline}
+
+STRICT TIMING RULES:
+1. Read EVERY line from start to finish before picking.
+2. NEVER trigger the edit during greetings, opening setup, or mundane logistics ("here you go", "put that in your phone", "what's your name", "can I ask you something").
+3. Find the SPECIFIC moment the smooth pickup line, clever move (like knowing her name), bold flirt, or getting her number / "love you too" reaction LANDS.
+4. Pick `after_utterance_id` = the line ID where that rizz punchline (or her immediate impressed reaction like "that was slick" / "okay") FINISHES speaking.
+5. Prefer a punchline occurring AFTER at least 20% of the clip so the viewer understands the setup first.
+
+Return ONLY valid JSON:
+{{
+  "after_utterance_id": 8,
+  "spoken_punchline": "the exact rizz line that just finished",
+  "reason": "why the beat drop hits best right after this line"
+}}
+"""
+    try:
+        res = gemini_generate_json(client, prompt, temperature=0.1)
+        uid = int(res.get("after_utterance_id", -1))
+        if 0 <= uid < len(utterances):
+            utt = utterances[uid]
+            utt_end = float(utt["end"])
+            next_start = utt["next_start"]
+
+            # Land cleanly in the natural pause right after the line finishes (never cutting next word)
+            if next_start is not None and next_start > utt_end:
+                pad = min(0.22, (next_start - utt_end) * 0.65)
+            else:
+                pad = 0.20
+
+            punch_sec = max(2.0, min(edited_dur, utt_end + pad))
+            print(
+                f"[Timing] Locked edit to {punch_sec:.2f}s "
+                f"(after line [{uid}] '{utt['text']}' @ {utt_end:.2f}s | "
+                f"reason: {res.get('reason', '')})",
+                flush=True,
+            )
+            return round(punch_sec, 2)
+    except Exception as e:
+        print(f"[WARN] Post-jumpcut punchline timing skipped ({e}); using fallback.", flush=True)
+
+    return round(max(2.0, min(edited_dur - 0.2, fallback_sec)), 2)
+
+
+def ass_filter_str(ass_path: Path) -> str:
+    if FONTS_DIR.exists():
+        return f"ass={ass_path.as_posix()}:fontsdir={FONTS_DIR.as_posix()}"
+    return f"ass={ass_path.as_posix()}"
 
 
 # ================= STEP 5: HYBRID VIRAL EDITING PIPELINE =================
@@ -824,24 +921,22 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         print(f"[WARN] edit.sh exited with {res.returncode}: {res.stderr[-500:]}\nContinuing with cleaned clip.", flush=True)
         shutil.copy(cleaned_clip, skill_out)
 
-    # 5D. Burn custom-sized, word-by-word active-highlighted viral captions
-    captioned_out = WORK_DIR / "step2b_captioned.mp4"
-    highlight = "red" if plan.get("vibe") == "smooth_rizz" else "yellow"
-    skill_out = generate_and_burn_viral_captions(
-        skill_out,
-        captioned_out,
-        font_name=CAPTION_FONT_NAME,
-        font_size=CAPTION_FONT_SIZE,
-        highlight_color=highlight,
-        words_per_chunk=CAPTION_WORDS_PER_CHUNK,
-    )
-
-    # Recalculate punchline timestamp proportionally after jump cuts
+    # 5D. Extract exact post-jumpcut word timeline & lock punchline to finished rizz sentence
+    word_timeline = extract_word_timeline(skill_out)
     edited_dur = get_duration(skill_out)
     ratio = edited_dur / max(raw_span, 1.0)
-    punch_sec = max(2.0, min(edited_dur - 2.0, plan["punchline_offset_sec"] * ratio))
+    fallback_punch = max(2.0, min(edited_dur - 0.5, plan["punchline_offset_sec"] * ratio))
+    punch_sec = find_post_jumpcut_punchline(
+        client,
+        word_timeline,
+        edited_dur,
+        fallback_punch,
+        plan.get("hook_text", ""),
+    )
 
-    # 5E. Splice Full-Screen 9:16 Reaction Meme Cutaway + White Flash + 1.15x Punch-In Zoom
+    highlight = "red" if plan.get("vibe") == "smooth_rizz" else "yellow"
+
+    # 5E. Splice Meme Cutaway + White Flash + 1.15x Zoom, burning captions AFTER zoom so they never hit the watermark
     current_video = skill_out
     meme_name = plan.get("meme_file", "")
     meme_path = MEMES_DIR / meme_name if meme_name else None
@@ -852,11 +947,21 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         part2 = WORK_DIR / "part2_zoom.mp4"
         spliced = WORK_DIR / "step3_spliced.mp4"
 
+        part1_words = [w for w in word_timeline if w["start"] < punch_sec]
+        part2_words = [w for w in word_timeline if w["start"] >= punch_sec]
+
+        p1_ass = WORK_DIR / "caps_part1.ass"
+        p1_has_caps = write_ass_captions(part1_words, p1_ass, highlight_color=highlight, time_offset=0.0)
+        p1_vf_parts = []
+        if p1_has_caps:
+            p1_vf_parts.append(ass_filter_str(p1_ass))
+        p1_vf_parts.append(f"fade=t=out:st={max(0.0, punch_sec - 0.12):.2f}:d=0.12:color=white,fps=30,setsar=1")
+
         run_cmd([
             "ffmpeg", "-y", "-i", str(current_video),
             "-t", f"{punch_sec:.2f}",
-            "-vf", f"fade=t=out:st={max(0.0, punch_sec - 0.12):.2f}:d=0.12:color=white,fps=30,setsar=1",
-            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-vf", ",".join(p1_vf_parts),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "44100", "-ac", "2",
             str(part1),
         ])
@@ -867,25 +972,38 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         meme_cmd += [
             "-t", "1.8",
             "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
-            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-ar", "44100", "-ac", "2",
             str(meme_norm),
         ]
         run_cmd(meme_cmd)
 
-        run_cmd([
-            "ffmpeg", "-y", "-ss", f"{punch_sec:.2f}", "-i", str(current_video),
-            "-vf", "scale=1242:2208,crop=1080:1920,fade=t=in:st=0:d=0.12:color=white,fps=30,setsar=1",
-            "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2",
-            str(part2),
-        ])
+        concat_entries = [f"file '{part1.resolve()}'", f"file '{meme_norm.resolve()}'"]
+
+        # Only splice part2 if meaningful reaction footage remains after the rizz line finishes
+        if edited_dur - punch_sec >= 0.6:
+            p2_ass = WORK_DIR / "caps_part2.ass"
+            p2_has_caps = write_ass_captions(
+                part2_words, p2_ass, highlight_color=highlight, time_offset=punch_sec
+            )
+            # Zoom FIRST, then burn captions on the 1080x1920 canvas so they stay cleanly above the watermark
+            p2_vf_parts = ["scale=1242:2208,crop=1080:1920"]
+            if p2_has_caps:
+                p2_vf_parts.append(ass_filter_str(p2_ass))
+            p2_vf_parts.append("fade=t=in:st=0:d=0.12:color=white,fps=30,setsar=1")
+
+            run_cmd([
+                "ffmpeg", "-y", "-i", str(current_video),
+                "-ss", f"{punch_sec:.2f}",
+                "-vf", ",".join(p2_vf_parts),
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2",
+                str(part2),
+            ])
+            concat_entries.append(f"file '{part2.resolve()}'")
 
         concat_list = WORK_DIR / "concat.txt"
-        concat_list.write_text(
-            f"file '{part1.resolve()}'\nfile '{meme_norm.resolve()}'\nfile '{part2.resolve()}'\n",
-            encoding="utf-8",
-        )
+        concat_list.write_text("\n".join(concat_entries) + "\n", encoding="utf-8")
         run_cmd([
             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
             "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
@@ -893,6 +1011,18 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
             str(spliced),
         ])
         current_video = spliced
+    else:
+        full_ass = WORK_DIR / "viral_captions.ass"
+        if write_ass_captions(word_timeline, full_ass, highlight_color=highlight, time_offset=0.0):
+            captioned_out = WORK_DIR / "step2b_captioned.mp4"
+            run_cmd([
+                "ffmpeg", "-y", "-i", str(current_video),
+                "-vf", ass_filter_str(full_ass),
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "copy",
+                str(captioned_out),
+            ])
+            current_video = captioned_out
 
     # 5F. Mix Dynamic Audio Drop ("Love Me" or matched sound) + Bottom-Center Watermark
     final_output = WORK_DIR / "final_short.mp4"
@@ -949,8 +1079,7 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         ])
 
     return final_output
-
-
+    
 # ================= STEP 6: YOUTUBE SCHEDULED UPLOAD =================
 def upload_to_youtube(video_path: Path, plan: dict, publish_at_iso: str) -> str:
     client_id = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
