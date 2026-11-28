@@ -15,4 +15,5 @@ https://www.youtube.com/@TheDailyDropout/videos
 https://www.youtube.com/@AYDofficial/videos
 https://www.youtube.com/@Rizzonomics000/videos
 https://www.youtube.com/@Rizzonomics000/shorts
+https://www.youtube.com/@@edtki/videos
 # Add direct YouTube long-form URLs, YouTube Shorts, or Instagram Reel URLs below (1 per line):
