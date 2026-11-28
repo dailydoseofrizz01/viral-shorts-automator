@@ -13,4 +13,6 @@ https://www.youtube.com/@Marlon_Moments/videos
 https://www.youtube.com/@TheDailyDropout/shorts
 https://www.youtube.com/@TheDailyDropout/videos
 https://www.youtube.com/@AYDofficial/videos
+https://www.youtube.com/@Rizzonomics000/videos
+https://www.youtube.com/@Rizzonomics000/shorts
 # Add direct YouTube long-form URLs, YouTube Shorts, or Instagram Reel URLs below (1 per line):
