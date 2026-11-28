@@ -17,6 +17,11 @@ jobs:
     timeout-minutes: 35
 
     steps:
+      - name: Free Disk Space on Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Checkout Repository
         uses: actions/checkout@v4
 
@@ -68,18 +73,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Cache Pip & Whisper Models
+      - name: Cache Whisper Models
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/whisper
-          key: ${{ runner.os }}-rizz-deps-v1
+          path: ~/.cache/whisper
+          key: ${{ runner.os }}-rizz-whisper-v2
 
       - name: Install Python Dependencies
         run: |
-          pip install --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider pysocks
-          pip install -r requirements.txt
+          pip install --no-cache-dir --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider pysocks
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -r requirements.txt
 
       - name: Run Automated Clipping, Captions, Watermark Blur & Upload
         env:
