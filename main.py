@@ -1285,7 +1285,7 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
             ])
             current_video = captioned_out
 
-    # 5F. Mix Dynamic Audio Drop ("Love Me" or matched sound) + Bottom-Center Watermark
+    # 5F. Mix Dynamic Audio Drop + Bottom-Center Watermark (Instagram Reels-safe bitrate & locked A/V length)
     final_output = WORK_DIR / "final_short.mp4"
     final_dur = min(get_duration(current_video), MAX_SHORT_SECONDS)
     delay_ms = int(punch_sec * 1000)
@@ -1296,7 +1296,6 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
     inputs = ["-i", str(current_video)]
     filter_parts = []
     v_label = "[0:v]"
-    a_label = "[0:a]"
     next_idx = 1
 
     if WATERMARK_IMG.exists():
@@ -1317,27 +1316,26 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
             f"volume=0.42,adelay={delay_ms}|{delay_ms}[drop]"
         )
         filter_parts.append("[0:a]volume=0.95[orig]")
-        filter_parts.append("[orig][drop]amix=inputs=2:duration=first:dropout_transition=2[aout]")
-        a_label = "[aout]"
-
-    if filter_parts:
-        run_cmd([
-            "ffmpeg", "-y", *inputs,
-            "-t", f"{MAX_SHORT_SECONDS:.2f}",
-            "-filter_complex", ";".join(filter_parts),
-            "-map", v_label, "-map", a_label,
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            str(final_output),
-        ])
+        filter_parts.append("[orig][drop]amix=inputs=2:duration=first:dropout_transition=2,apad[aout]")
     else:
-        run_cmd([
-            "ffmpeg", "-y", "-i", str(current_video),
-            "-t", f"{MAX_SHORT_SECONDS:.2f}",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            str(final_output),
-        ])
+        filter_parts.append("[0:a]apad[aout]")
+    a_label = "[aout]"
+
+    # Cap bitrate (~3.5 Mbps max, ~10-18 MB total) + 48kHz AAC + exact A/V sync via apad & -shortest
+    run_cmd([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", ";".join(filter_parts),
+        "-map", v_label, "-map", a_label,
+        "-t", f"{final_dur:.2f}",
+        "-shortest",
+        "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
+        "-preset", "medium", "-crf", "23",
+        "-maxrate", "3500k", "-bufsize", "7000k",
+        "-g", "60", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
+        "-movflags", "+faststart",
+        str(final_output),
+    ])
 
     return final_output
     
@@ -1411,82 +1409,146 @@ def check_instagram_token_expiry(access_token: str):
     except Exception:
         pass
 
+def upload_temp_public_video(video_path: Path) -> str:
+    """Uploads the MP4 to a 1-hour ephemeral public host for Meta's async video_url fallback."""
+    try:
+        with open(video_path, "rb") as f:
+            res = requests.post(
+                "https://litterbox.catbox.moe/resources/internals/api.php",
+                data={"reqtype": "fileupload", "time": "1h"},
+                files={"fileToUpload": (video_path.name, f, "video/mp4")},
+                timeout=180,
+            )
+        url = res.text.strip()
+        if res.ok and url.startswith("http"):
+            print(f"[Instagram] Temporary host ready (litterbox): {url}", flush=True)
+            return url
+        print(f"[WARN] Litterbox upload returned {res.status_code}: {url[:160]}", flush=True)
+    except Exception as e:
+        print(f"[WARN] Litterbox temp upload failed: {e}", flush=True)
+
+    with open(video_path, "rb") as f:
+        res = requests.post(
+            "https://tmpfiles.org/api/v1/upload",
+            files={"file": (video_path.name, f, "video/mp4")},
+            timeout=180,
+        )
+    data = res.json()
+    raw_url = data.get("data", {}).get("url", "")
+    if data.get("status") == "success" and raw_url:
+        direct_url = raw_url.replace("http://", "https://").replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+        print(f"[Instagram] Temporary host ready (tmpfiles): {direct_url}", flush=True)
+        return direct_url
+    raise RuntimeError(f"All temporary public video hosts failed: {data}")
+
+
+def _poll_and_publish_ig_container(container_id: str, ig_user_id: str, access_token: str) -> str:
+    status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
+    for _ in range(40):
+        st = requests.get(
+            status_url,
+            params={"fields": "status_code,status", "access_token": access_token},
+            timeout=15,
+        ).json()
+        code = st.get("status_code")
+        print(f"[Instagram] Processing status: {code}", flush=True)
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram processing failed: {st}")
+        time.sleep(10)
+    else:
+        raise TimeoutError("Instagram Reel processing timed out.")
+
+    pub_res = requests.post(
+        f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media_publish",
+        data={"creation_id": container_id, "access_token": access_token},
+        timeout=30,
+    ).json()
+
+    if "id" not in pub_res:
+        raise RuntimeError(f"Instagram publish failed: {pub_res}")
+
+    print(f"[Instagram] Published Reel ID: {pub_res['id']}", flush=True)
+    return pub_res["id"]
+
+
 def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
     access_token = os.environ["INSTAGRAM_ACCESS_TOKEN"]
     ig_user_id = os.environ["INSTAGRAM_ACCOUNT_ID"]
 
     check_instagram_token_expiry(access_token)
 
-    last_err = None
-    for attempt in range(1, 4):
-        try:
-            init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
-            init_res = requests.post(
-                init_url,
-                data={
-                    "media_type": "REELS",
-                    "upload_type": "resumable",
-                    "caption": caption,
-                    "share_to_feed": "true",
-                    "access_token": access_token,
-                },
-                timeout=30,
-            ).json()
+    file_size = video_path.stat().st_size
+    print(f"[Instagram] Final Reel size: {file_size / (1024 * 1024):.2f} MB", flush=True)
+    init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
 
-            if "id" not in init_res:
-                raise RuntimeError(f"Instagram container init failed: {init_res}")
+    # Method 1: Direct resumable binary upload (fast path for smaller clips)
+    rupload_err = None
+    try:
+        init_res = requests.post(
+            init_url,
+            data={
+                "media_type": "REELS",
+                "upload_type": "resumable",
+                "caption": caption,
+                "share_to_feed": "true",
+                "access_token": access_token,
+            },
+            timeout=30,
+        ).json()
+        if "id" not in init_res:
+            raise RuntimeError(f"Instagram container init failed: {init_res}")
 
-            container_id = init_res["id"]
-            upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{container_id}"
+        container_id = init_res["id"]
+        upload_uri = init_res.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{IG_API_VERSION}/{container_id}"
 
-            file_size = video_path.stat().st_size
-            headers = {
-                "Authorization": f"OAuth {access_token}",
-                "offset": "0",
-                "file_size": str(file_size),
-                "Content-Type": "application/octet-stream",
-            }
-            with open(video_path, "rb") as f:
-                up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
-            print(f"[Instagram] Attempt {attempt}/3 upload result: {up_res}", flush=True)
+        headers = {
+            "Authorization": f"OAuth {access_token}",
+            "offset": "0",
+            "file_size": str(file_size),
+            "Content-Type": "application/octet-stream",
+        }
+        with open(video_path, "rb") as f:
+            up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
+        print(f"[Instagram] Resumable upload result: {up_res}", flush=True)
 
-            if not up_res.get("success"):
-                raise RuntimeError(f"Instagram binary upload rejected: {up_res}")
+        if not up_res.get("success"):
+            raise RuntimeError(f"Instagram binary upload rejected: {up_res}")
 
-            status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
-            for _ in range(36):
-                st = requests.get(
-                    status_url,
-                    params={"fields": "status_code,status", "access_token": access_token},
-                    timeout=15,
+        return _poll_and_publish_ig_container(container_id, ig_user_id, access_token)
+    except Exception as e:
+        rupload_err = e
+        print(f"[WARN] Resumable upload failed ({e}); switching to async video_url fallback...", flush=True)
+
+    # Method 2: Async video_url upload (bypasses rupload's ~35s synchronous processing timeout)
+    last_err = rupload_err
+    try:
+        public_url = upload_temp_public_video(video_path)
+        for attempt in range(1, 3):
+            try:
+                init_res = requests.post(
+                    init_url,
+                    data={
+                        "media_type": "REELS",
+                        "video_url": public_url,
+                        "caption": caption,
+                        "share_to_feed": "true",
+                        "access_token": access_token,
+                    },
+                    timeout=30,
                 ).json()
-                code = st.get("status_code")
-                print(f"[Instagram] Processing status: {code}", flush=True)
-                if code == "FINISHED":
-                    break
-                if code in ("ERROR", "EXPIRED"):
-                    raise RuntimeError(f"Instagram processing failed: {st}")
-                time.sleep(10)
-            else:
-                raise TimeoutError("Instagram Reel processing timed out.")
-
-            pub_res = requests.post(
-                f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media_publish",
-                data={"creation_id": container_id, "access_token": access_token},
-                timeout=30,
-            ).json()
-
-            if "id" not in pub_res:
-                raise RuntimeError(f"Instagram publish failed: {pub_res}")
-
-            print(f"[Instagram] Published Reel ID: {pub_res['id']}", flush=True)
-            return pub_res["id"]
-
-        except Exception as e:
-            last_err = e
-            print(f"[WARN] Instagram attempt {attempt}/3 failed: {e}", flush=True)
-            if attempt < 3:
-                time.sleep(15)
+                if "id" not in init_res:
+                    raise RuntimeError(f"Instagram video_url container init failed: {init_res}")
+                print(f"[Instagram] Created async video_url container (attempt {attempt}/2): {init_res['id']}", flush=True)
+                return _poll_and_publish_ig_container(init_res["id"], ig_user_id, access_token)
+            except Exception as e:
+                last_err = e
+                print(f"[WARN] Async video_url attempt {attempt}/2 failed: {e}", flush=True)
+                if attempt < 2:
+                    time.sleep(15)
+    except Exception as e:
+        last_err = f"{rupload_err} | video_url fallback failed: {e}"
 
     raise RuntimeError(str(last_err))
     
