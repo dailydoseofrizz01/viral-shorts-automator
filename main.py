@@ -1568,7 +1568,7 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
     raise RuntimeError(str(last_err))
     
 def format_credited_captions(base_caption: str, source: dict) -> tuple:
-    """Appends original creator credit and contact notice above the hashtags."""
+    """Appends original creator credit, YouTube URL, and contact notice identically for YouTube and Instagram."""
     name = (source.get("creator_name") or "").strip()
     handle = (source.get("creator_handle") or "").strip()
     url = (source.get("url") or "").strip()
@@ -1580,13 +1580,9 @@ def format_credited_captions(base_caption: str, source: dict) -> tuple:
 
     notice = "🙌 All rights belong to the respective creator. Reach out at dailydoseofrizz01@gmail.com for any concerns"
 
-    yt_credit = (
+    credit_block = (
         f"🎥 Credit: {credit_label} on YouTube\n"
         f"🔗 Original video: {url}\n"
-        f"{notice}"
-    )
-    ig_credit = (
-        f"🎥 Credit: {credit_label} (YouTube)\n"
         f"{notice}"
     )
 
@@ -1594,13 +1590,11 @@ def format_credited_captions(base_caption: str, source: dict) -> tuple:
     sep = "\n\n#" if "\n\n#" in text else ("\n#" if "\n#" in text else None)
     if sep:
         body, tags = text.split(sep, 1)
-        yt_caption = f"{body.strip()}\n\n{yt_credit}\n\n#{tags.strip()}"
-        ig_caption = f"{body.strip()}\n\n{ig_credit}\n\n#{tags.strip()}"
+        full_caption = f"{body.strip()}\n\n{credit_block}\n\n#{tags.strip()}"
     else:
-        yt_caption = f"{text}\n\n{yt_credit}"
-        ig_caption = f"{text}\n\n{ig_credit}"
+        full_caption = f"{text}\n\n{credit_block}"
 
-    return yt_caption, ig_caption
+    return full_caption, full_caption
     
 # ================= MAIN ORCHESTRATOR =================
 def main():
