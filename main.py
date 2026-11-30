@@ -207,6 +207,12 @@ def get_candidate_sources(history: dict, limit: int = 20) -> list:
             continue
 
         raw_items = [c for c in (data.get("entries") or [data]) if c]
+        entry_handle = ""
+        if "/@" in entry:
+            entry_handle = "@" + entry.split("/@", 1)[1].split("/", 1)[0].split("?", 1)[0]
+        default_creator = (data.get("channel") or data.get("uploader") or "").strip()
+        default_handle = (data.get("uploader_id") or entry_handle).strip()
+
         chan_primary = []
         chan_fallback = []
 
@@ -232,6 +238,13 @@ def get_candidate_sources(history: dict, limit: int = 20) -> list:
             if len(prev_clips) >= max_uses:
                 continue
 
+            creator_name = (item.get("channel") or item.get("uploader") or default_creator).strip()
+            creator_handle = (item.get("uploader_id") or default_handle).strip()
+            if creator_handle and not creator_handle.startswith("@"):
+                creator_handle = f"@{creator_handle}"
+            if not creator_name:
+                creator_name = creator_handle.lstrip("@") or "Original Creator"
+
             seen_uids.add(uid)
             views = item.get("view_count")
             cand = {
@@ -240,6 +253,8 @@ def get_candidate_sources(history: dict, limit: int = 20) -> list:
                 "is_youtube": "youtube" in extractor or "youtu.be" in url or "youtube.com" in url,
                 "url": url,
                 "title": item.get("title") or "Public Rizz Moment",
+                "creator_name": creator_name,
+                "creator_handle": creator_handle,
                 "duration": duration or 0,
                 "views": views or 0,
                 "used_ranges": prev_clips,
@@ -1552,6 +1567,41 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
 
     raise RuntimeError(str(last_err))
     
+def format_credited_captions(base_caption: str, source: dict) -> tuple:
+    """Appends original creator credit and contact notice above the hashtags."""
+    name = (source.get("creator_name") or "").strip()
+    handle = (source.get("creator_handle") or "").strip()
+    url = (source.get("url") or "").strip()
+
+    if name and handle and name.lower().replace(" ", "") != handle.lstrip("@").lower():
+        credit_label = f"{name} ({handle})"
+    else:
+        credit_label = handle or name or "Original Creator"
+
+    notice = "🙌 All rights belong to the respective creator. Reach out at dailydoseofrizz01@gmail.com for any concerns"
+
+    yt_credit = (
+        f"🎥 Credit: {credit_label} on YouTube\n"
+        f"🔗 Original video: {url}\n"
+        f"{notice}"
+    )
+    ig_credit = (
+        f"🎥 Credit: {credit_label} (YouTube)\n"
+        f"{notice}"
+    )
+
+    text = (base_caption or "").strip()
+    sep = "\n\n#" if "\n\n#" in text else ("\n#" if "\n#" in text else None)
+    if sep:
+        body, tags = text.split(sep, 1)
+        yt_caption = f"{body.strip()}\n\n{yt_credit}\n\n#{tags.strip()}"
+        ig_caption = f"{body.strip()}\n\n{ig_credit}\n\n#{tags.strip()}"
+    else:
+        yt_caption = f"{text}\n\n{yt_credit}"
+        ig_caption = f"{text}\n\n{ig_credit}"
+
+    return yt_caption, ig_caption
+    
 # ================= MAIN ORCHESTRATOR =================
 def main():
     if WORK_DIR.exists():
@@ -1649,21 +1699,23 @@ def main():
     publish_dt = datetime.now(timezone.utc) + timedelta(minutes=SCHEDULE_OFFSET_MINUTES)
     publish_iso = publish_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    yt_caption, ig_caption = format_credited_captions(plan["caption"], source)
+    yt_plan = {**plan, "caption": yt_caption}
+
     yt_id, ig_id = None, None
     errors = []
 
     try:
-        yt_id = upload_to_youtube(final_short, plan, publish_iso)
+        yt_id = upload_to_youtube(final_short, yt_plan, publish_iso)
     except Exception as e:
         errors.append(f"YouTube upload failed: {e}")
         print(f"[ERROR] {errors[-1]}", flush=True)
 
     try:
-        ig_id = upload_to_instagram_reels(final_short, plan["caption"])
+        ig_id = upload_to_instagram_reels(final_short, ig_caption)
     except Exception as e:
         errors.append(f"Instagram upload failed: {e}")
         print(f"[ERROR] {errors[-1]}", flush=True)
-
     if yt_id or ig_id:
         history["clips"].setdefault(source["uid"], []).append({
             "start": plan["start_sec"],
