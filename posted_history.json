@@ -501,15 +501,26 @@
         "ig_id": "18156685207470303",
         "posted_utc": "2026-12-03T17:59:50.710363+00:00"
       }
+    ],
+    "youtube_0sMkVD4cnDo": [
+      {
+        "start": 0.0,
+        "end": 35.5,
+        "meme": "impossible-aaa.mp4",
+        "audio": "jmsn-love-me-grok-song.mp3",
+        "yt_id": "8rpdUIVZp-Q",
+        "ig_id": null,
+        "posted_utc": "2026-12-04T02:16:51.571572+00:00"
+      }
     ]
   },
   "recent_memes": [
     "shrek-shrek-rizz.mp4",
-    "shrek-shrek-rizz.mp4",
     "impossible-aaa.mp4",
     "evil-shrek-shrek.mp4",
     "anthony-edwards-anthony-edwards-cook.mp4",
-    "shrek-shrek-rizz.mp4"
+    "shrek-shrek-rizz.mp4",
+    "impossible-aaa.mp4"
   ],
   "recent_audio": [
     "jmsn-love-me-grok-song.mp3",
@@ -529,6 +540,7 @@
     "youtube_TUfyuJ-U-B0",
     "youtube_kumHcq0k8as",
     "youtube_mu5j6xfsqqY",
-    "youtube_sDwkTN5K-Fk"
+    "youtube_sDwkTN5K-Fk",
+    "youtube_Xjf7qr9bHO0"
   ]
 }
