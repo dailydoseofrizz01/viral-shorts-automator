@@ -1,6 +1,6 @@
-https://www.youtube.com/@ejaycruzz/videos
+https://www.youtube.com/@jrakey/videos
 https://www.youtube.com/@KlaineRanks/shorts
-https://www.youtube.com/@ejaycruzz/shorts
+https://www.youtube.com/@jrakey/shorts
 https://www.youtube.com/@LlMON_2/shorts
 https://www.youtube.com/@TheBurnsTwins/videos
 https://www.youtube.com/@Tomerlawtonc/videos
@@ -15,5 +15,12 @@ https://www.youtube.com/@TheDailyDropout/videos
 https://www.youtube.com/@AYDofficial/videos
 https://www.youtube.com/@Rizzonomics000/videos
 https://www.youtube.com/@Rizzonomics000/shorts
-https://www.youtube.com/@@edtki/videos
+https://www.youtube.com/@edtki/videos
+https://www.youtube.com/@yungemannn/videos
+https://www.youtube.com/@DutchBrahsGaming/videos
+https://www.youtube.com/@yungemannn/videos
+https://www.youtube.com/@22francc/videos
+https://www.youtube.com/@agunggpranata/videos
+https://www.youtube.com/@jaythrock/videos
+
 # Add direct YouTube long-form URLs, YouTube Shorts, or Instagram Reel URLs below (1 per line):
