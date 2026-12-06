@@ -1347,8 +1347,8 @@ def build_edited_short(client: genai.Client, raw_video: Path, plan: dict) -> Pat
         "-t", f"{final_dur:.2f}",
         "-shortest",
         "-c:v", "libx264", "-profile:v", "high", "-level", "4.0",
-        "-preset", "medium", "-crf", "23",
-        "-maxrate", "3500k", "-bufsize", "7000k",
+        "-preset", "medium", "-crf", "24",
+        "-maxrate", "2200k", "-bufsize", "4400k",
         "-g", "60", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k",
         "-movflags", "+faststart",
@@ -1427,42 +1427,134 @@ def check_instagram_token_expiry(access_token: str):
     except Exception:
         pass
 
-def upload_temp_public_video(video_path: Path) -> str:
-    """Uploads the MP4 to a 1-hour ephemeral public host for Meta's async video_url fallback."""
+def _verify_public_mp4_url(url: str) -> bool:
+    """Confirms a temp host returns real MP4 bytes (not an HTML error or bot page)."""
+    try:
+        r = requests.get(
+            url,
+            headers={"Range": "bytes=0-63", "User-Agent": "Mozilla/5.0"},
+            timeout=20,
+            allow_redirects=True,
+        )
+        head = r.content[:64].lower()
+        if r.status_code not in (200, 206) or not head:
+            return False
+        if b"<html" in head or b"<!doc" in head:
+            return False
+        ct = r.headers.get("Content-Type", "").lower()
+        return b"ftyp" in head or "video" in ct or "octet-stream" in ct
+    except Exception:
+        return False
+
+
+def _upload_to_cloudinary(video_path: Path):
+    """Uploads to Cloudinary if CLOUDINARY_URL secret is set; returns (url, cleanup_fn)."""
+    raw_url = os.getenv("CLOUDINARY_URL", "").strip()
+    if not raw_url:
+        return None, None
+
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw_url)
+    api_key = parsed.username
+    api_secret = parsed.password
+    cloud_name = parsed.hostname
+    if not (api_key and api_secret and cloud_name):
+        print("[WARN] CLOUDINARY_URL format invalid; skipping Cloudinary.", flush=True)
+        return None, None
+
+    public_id = f"ig_tmp_{int(time.time())}"
+    ts = str(int(time.time()))
+    sig = hashlib.sha1(f"public_id={public_id}&timestamp={ts}{api_secret}".encode("utf-8")).hexdigest()
+
+    with open(video_path, "rb") as f:
+        res = requests.post(
+            f"https://api.cloudinary.com/v1_1/{cloud_name}/video/upload",
+            data={
+                "api_key": api_key,
+                "timestamp": ts,
+                "public_id": public_id,
+                "signature": sig,
+            },
+            files={"file": (video_path.name, f, "video/mp4")},
+            timeout=180,
+        )
+    data = res.json()
+    secure_url = data.get("secure_url")
+    if not secure_url:
+        raise RuntimeError(f"Cloudinary upload failed: {data}")
+
+    def _cleanup():
+        try:
+            d_ts = str(int(time.time()))
+            d_sig = hashlib.sha1(f"public_id={public_id}&timestamp={d_ts}{api_secret}".encode("utf-8")).hexdigest()
+            requests.post(
+                f"https://api.cloudinary.com/v1_1/{cloud_name}/video/destroy",
+                data={
+                    "api_key": api_key,
+                    "timestamp": d_ts,
+                    "public_id": public_id,
+                    "signature": d_sig,
+                },
+                timeout=20,
+            )
+            print("[Instagram] Cleaned up temporary Cloudinary video.", flush=True)
+        except Exception:
+            pass
+
+    print(f"[Instagram] Temporary host ready (cloudinary): {secure_url}", flush=True)
+    return secure_url, _cleanup
+
+
+def _iter_temp_public_urls(video_path: Path):
+    """Yields (host_name, url, cleanup_fn) across independent verified hosts."""
+    # 1. Cloudinary CDN (permanent zero-timeout solution when CLOUDINARY_URL secret is set)
+    if os.getenv("CLOUDINARY_URL", "").strip():
+        try:
+            url, cleanup = _upload_to_cloudinary(video_path)
+            if url:
+                yield "cloudinary", url, cleanup
+        except Exception as e:
+            print(f"[WARN] Cloudinary temp upload failed: {e}", flush=True)
+
+    # 2. Uguu.se (direct static MP4 links, auto-expires in 3h)
+    try:
+        with open(video_path, "rb") as f:
+            res = requests.post(
+                "https://uguu.se/upload",
+                headers={"User-Agent": "Mozilla/5.0"},
+                files={"files[]": (video_path.name, f, "video/mp4")},
+                timeout=180,
+            )
+        data = res.json()
+        url = (data.get("files") or [{}])[0].get("url", "").strip()
+        if url.startswith("http") and _verify_public_mp4_url(url):
+            print(f"[Instagram] Temporary host ready (uguu): {url}", flush=True)
+            yield "uguu", url, None
+    except Exception as e:
+        print(f"[WARN] Uguu temp upload failed: {e}", flush=True)
+
+    # 3. Litterbox (1h expiry)
     try:
         with open(video_path, "rb") as f:
             res = requests.post(
                 "https://litterbox.catbox.moe/resources/internals/api.php",
+                headers={"User-Agent": "Mozilla/5.0"},
                 data={"reqtype": "fileupload", "time": "1h"},
                 files={"fileToUpload": (video_path.name, f, "video/mp4")},
                 timeout=180,
             )
         url = res.text.strip()
-        if res.ok and url.startswith("http"):
+        if res.ok and url.startswith("http") and _verify_public_mp4_url(url):
             print(f"[Instagram] Temporary host ready (litterbox): {url}", flush=True)
-            return url
-        print(f"[WARN] Litterbox upload returned {res.status_code}: {url[:160]}", flush=True)
+            yield "litterbox", url, None
     except Exception as e:
         print(f"[WARN] Litterbox temp upload failed: {e}", flush=True)
-
-    with open(video_path, "rb") as f:
-        res = requests.post(
-            "https://tmpfiles.org/api/v1/upload",
-            files={"file": (video_path.name, f, "video/mp4")},
-            timeout=180,
-        )
-    data = res.json()
-    raw_url = data.get("data", {}).get("url", "")
-    if data.get("status") == "success" and raw_url:
-        direct_url = raw_url.replace("http://", "https://").replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
-        print(f"[Instagram] Temporary host ready (tmpfiles): {direct_url}", flush=True)
-        return direct_url
-    raise RuntimeError(f"All temporary public video hosts failed: {data}")
 
 
 def _poll_and_publish_ig_container(container_id: str, ig_user_id: str, access_token: str) -> str:
     status_url = f"https://graph.facebook.com/{IG_API_VERSION}/{container_id}"
-    for _ in range(40):
+    for _ in range(20):
         st = requests.get(
             status_url,
             params={"fields": "status_code,status", "access_token": access_token},
@@ -1497,11 +1589,12 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
 
     check_instagram_token_expiry(access_token)
 
-    file_size = video_path.stat().st_size
+    video_bytes = video_path.read_bytes()
+    file_size = len(video_bytes)
     print(f"[Instagram] Final Reel size: {file_size / (1024 * 1024):.2f} MB", flush=True)
     init_url = f"https://graph.facebook.com/{IG_API_VERSION}/{ig_user_id}/media"
 
-    # Method 1: Direct resumable binary upload (fast path for smaller clips)
+    # Method 1: Direct resumable binary upload (exact Meta rupload headers, no Content-Type override)
     rupload_err = None
     try:
         init_res = requests.post(
@@ -1525,10 +1618,8 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
             "Authorization": f"OAuth {access_token}",
             "offset": "0",
             "file_size": str(file_size),
-            "Content-Type": "application/octet-stream",
         }
-        with open(video_path, "rb") as f:
-            up_res = requests.post(upload_uri, headers=headers, data=f, timeout=300).json()
+        up_res = requests.post(upload_uri, headers=headers, data=video_bytes, timeout=300).json()
         print(f"[Instagram] Resumable upload result: {up_res}", flush=True)
 
         if not up_res.get("success"):
@@ -1539,34 +1630,31 @@ def upload_to_instagram_reels(video_path: Path, caption: str) -> str:
         rupload_err = e
         print(f"[WARN] Resumable upload failed ({e}); switching to async video_url fallback...", flush=True)
 
-    # Method 2: Async video_url upload (bypasses rupload's ~35s synchronous processing timeout)
+    # Method 2: Async video_url across independent verified hosts (Cloudinary -> Uguu -> Litterbox)
     last_err = rupload_err
-    try:
-        public_url = upload_temp_public_video(video_path)
-        for attempt in range(1, 3):
-            try:
-                init_res = requests.post(
-                    init_url,
-                    data={
-                        "media_type": "REELS",
-                        "video_url": public_url,
-                        "caption": caption,
-                        "share_to_feed": "true",
-                        "access_token": access_token,
-                    },
-                    timeout=30,
-                ).json()
-                if "id" not in init_res:
-                    raise RuntimeError(f"Instagram video_url container init failed: {init_res}")
-                print(f"[Instagram] Created async video_url container (attempt {attempt}/2): {init_res['id']}", flush=True)
-                return _poll_and_publish_ig_container(init_res["id"], ig_user_id, access_token)
-            except Exception as e:
-                last_err = e
-                print(f"[WARN] Async video_url attempt {attempt}/2 failed: {e}", flush=True)
-                if attempt < 2:
-                    time.sleep(15)
-    except Exception as e:
-        last_err = f"{rupload_err} | video_url fallback failed: {e}"
+    for host_name, public_url, cleanup_fn in _iter_temp_public_urls(video_path):
+        try:
+            init_res = requests.post(
+                init_url,
+                data={
+                    "media_type": "REELS",
+                    "video_url": public_url,
+                    "caption": caption,
+                    "share_to_feed": "true",
+                    "access_token": access_token,
+                },
+                timeout=30,
+            ).json()
+            if "id" not in init_res:
+                raise RuntimeError(f"Instagram video_url container init failed ({host_name}): {init_res}")
+            print(f"[Instagram] Created async video_url container via {host_name}: {init_res['id']}", flush=True)
+            return _poll_and_publish_ig_container(init_res["id"], ig_user_id, access_token)
+        except Exception as e:
+            last_err = e
+            print(f"[WARN] Async video_url via {host_name} failed: {e}", flush=True)
+        finally:
+            if cleanup_fn:
+                cleanup_fn()
 
     raise RuntimeError(str(last_err))
     
