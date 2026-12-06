@@ -490,6 +490,12 @@ def analyze_viral_moment(
         if p.suffix.lower() in (".mp3", ".wav", ".m4a")
     ) if AUDIO_DIR.exists() else []
 
+    # Enforce true rotation: hide recently used assets from Gemini until the others get a turn
+    meme_cooldown = max(1, min(len(available_memes) - 1, 3))
+    audio_cooldown = max(1, min(len(available_audio) - 1, 3))
+    eligible_memes = [m for m in available_memes if m not in recent_memes[-meme_cooldown:]] or available_memes
+    eligible_audio = [a for a in available_audio if a not in recent_audio[-audio_cooldown:]] or available_audio
+
     prompt = f"""
 You are a viral YouTube Shorts & Instagram Reels director for the channel "Daily Dose of Rizz".
 Our niche: public rizz, street interviews, smooth or funny pickup lines, public flirting, awkward dating rejections, or viral guy/girl reactions.
@@ -498,10 +504,10 @@ Video Title: {video_title}
 Total Duration: {video_duration:.1f}s
 Previously clipped ranges to AVOID: {json.dumps(used_ranges)}
 
-Available local meme cutaways: {json.dumps(available_memes)}
+Available local meme cutaways: {json.dumps(eligible_memes)}
 Recently used memes (AVOID repeating these if others fit): {json.dumps(recent_memes[-3:])}
 
-Available local audio/music drops: {json.dumps(available_audio)}
+Available local audio/music drops: {json.dumps(eligible_audio)}
 Recently used audio (AVOID repeating unless "love_me" is clearly the best fit for a smooth rizz moment): {json.dumps(recent_audio[-2:])}
 
 STEP 1 — SCORE RELEVANCE (`rizz_score` from 1 to 10):
@@ -537,7 +543,7 @@ Rules:
 - `punchline_offset_sec` = seconds AFTER `start_sec` where the smooth rizz line or punchline hits (triggers meme cutaway + audio drop + zoom-in).
 - `vibe` must be one of: "smooth_rizz", "awkward_fail", "shocking_twist".
 - Pick `meme_file` ONLY from Available local meme cutaways (or "" if empty).
-- Pick `audio_file` ONLY from Available local audio/music drops (or "" if empty). Use the "love_me" audio file for smooth/flirty W-rizz moments; rotate other tracks for rejections or comedic twists.
+- Pick `audio_file` ONLY from Available local audio/music drops (or "" if empty), matching the clip's vibe best.
 - `hook_text` must be 3–6 words, ALL CAPS, catchy, no quotes.
 - `hook_color` must be one of: "yellow", "white", "cyan".
 - `title` must be under 90 characters and include #rizz #shorts.
@@ -571,18 +577,15 @@ TRANSCRIPT:
     punch = float(plan.get("punchline_offset_sec", clip_len * 0.6))
     punch = max(2.5, min(clip_len - 2.5, punch))
 
-    if available_memes and plan.get("meme_file") not in available_memes:
-        fresh = [m for m in available_memes if m not in recent_memes[-3:]] or available_memes
-        plan["meme_file"] = random.choice(fresh)
-    if available_audio and plan.get("audio_file") not in available_audio:
-        fresh = [a for a in available_audio if a not in recent_audio[-2:]] or available_audio
-        plan["audio_file"] = random.choice(fresh)
+    if eligible_memes and plan.get("meme_file") not in eligible_memes:
+        plan["meme_file"] = random.choice(eligible_memes)
+    if eligible_audio and plan.get("audio_file") not in eligible_audio:
+        plan["audio_file"] = random.choice(eligible_audio)
 
     plan["start_sec"] = round(start, 2)
     plan["end_sec"] = round(end, 2)
     plan["punchline_offset_sec"] = round(punch, 2)
     return plan
-
 
 # ================= STEP 3: AI WATERMARK DETECTION & BLURRING =================
 def detect_and_blur_watermarks(client: genai.Client, vertical_clip: Path) -> Path:
