@@ -685,23 +685,34 @@
         "ig_id": "18456538345133970",
         "posted_utc": "2026-12-07T09:38:32.250634+00:00"
       }
+    ],
+    "youtube_Zdrcn9iX8P4": [
+      {
+        "start": 655.0,
+        "end": 691.5,
+        "meme": "shrek-shrek-rizz.mp4",
+        "audio": "2017x rizz #meme #sonic.mp3",
+        "yt_id": "OjeV0ardrys",
+        "ig_id": "18039637931891039",
+        "posted_utc": "2026-12-07T13:19:45.483196+00:00"
+      }
     ]
   },
   "recent_memes": [
-    "evil-shrek-shrek.mp4",
     "impossible-aaa.mp4",
     "shrek-shrek-rizz.mp4",
     "anthony-edwards-anthony-edwards-cook.mp4",
     "videoplayback.mp4",
-    "evil-shrek-shrek.mp4"
+    "evil-shrek-shrek.mp4",
+    "shrek-shrek-rizz.mp4"
   ],
   "recent_audio": [
-    "2017x rizz #meme #sonic.mp3",
     "jmsn-love-me-grok-song.mp3",
     "Ultimate rizzler.mp3",
     "2017x rizz #meme #sonic.mp3",
     "jmsn-love-me-grok-song.mp3",
-    "Ultimate rizzler.mp3"
+    "Ultimate rizzler.mp3",
+    "2017x rizz #meme #sonic.mp3"
   ],
   "rejected": [
     "youtube_gqoksfqNQmM",
