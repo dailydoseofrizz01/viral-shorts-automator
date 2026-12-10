@@ -470,6 +470,15 @@
         "yt_id": "RZf7hX2TAAk",
         "ig_id": "17984092959131284",
         "posted_utc": "2026-12-02T10:41:51.658483+00:00"
+      },
+      {
+        "start": 4.0,
+        "end": 27.5,
+        "meme": "evil-shrek-shrek.mp4",
+        "audio": "jmsn-love-me-grok-song.mp3",
+        "yt_id": "guZ9FJDhSQk",
+        "ig_id": "17969981378980735",
+        "posted_utc": "2026-12-10T17:43:47.609307+00:00"
       }
     ],
     "youtube_IkqH6khsrt4": [
@@ -825,20 +834,20 @@
     ]
   },
   "recent_memes": [
-    "videoplayback.mp4",
     "shrek-shrek-rizz.mp4",
     "impossible-aaa.mp4",
     "CEO of rizz.mp4",
     "ezgif-7fe8448fee71bd18.mp4",
-    "shrek-shrek-rizz.mp4"
+    "shrek-shrek-rizz.mp4",
+    "evil-shrek-shrek.mp4"
   ],
   "recent_audio": [
-    "jmsn-love-me-grok-song.mp3",
     "Ultimate rizzler.mp3",
     "2017x rizz #meme #sonic.mp3",
     "jmsn-love-me-grok-song.mp3",
     "Ultimate rizzler.mp3",
-    "2017x rizz #meme #sonic.mp3"
+    "2017x rizz #meme #sonic.mp3",
+    "jmsn-love-me-grok-song.mp3"
   ],
   "rejected": [
     "youtube_gqoksfqNQmM",
