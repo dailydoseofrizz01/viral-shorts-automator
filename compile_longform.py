@@ -428,15 +428,47 @@ def upload_compilation_to_youtube(video_path: Path, title: str, description: str
     )
     youtube = build("youtube", "v3", credentials=creds)
 
+  raw_tags = [
+        "rizz compilation",
+        "public rizz",
+        "w rizz",
+        "street interview",
+        "pickup lines",
+        "public pickup lines",
+        "smooth rizz",
+        "omegle rizz",
+        "ometv rizz",
+        "funny flirting",
+        "public flirting",
+        "best pickup lines",
+        "unspoken rizz",
+        "rizz moments",
+        "viral rizz",
+        "w rizz or l rizz",
+        "rizz god",
+        "girl reactions",
+        "dating street interviews",
+        "try not to laugh rizz",
+        "street rizz",
+        "flirting compilation",
+        "funny street interviews",
+        "rizz lines",
+        "daily dose of rizz",
+    ]
+
+    # Enforce YouTube's 500-char combined tag limit so the API never rejects the upload
+    safe_tags, total_len = [], 0
+    for tag in raw_tags:
+        cost = len(tag) + (3 if " " in tag else 1)
+        if total_len + cost <= 460:
+            safe_tags.append(tag)
+            total_len += cost
+
     body = {
         "snippet": {
             "title": title[:98],
             "description": description[:4950],
-            "tags": [
-                "rizz compilation", "public rizz", "street interview",
-                "w rizz", "pickup lines", "funny flirting",
-                "rizz moments", "daily dose of rizz",
-            ],
+            "tags": safe_tags,
             "categoryId": "23",  # Comedy
         },
         "status": {
@@ -563,14 +595,34 @@ def main():
     print(f"[Build] Compilation ready: {final_mp4} ({size_mb:.1f} MB)", flush=True)
 
     video_title = f"Ultimate Public Rizz Compilation Vol. {episode_num} ({len(compiled_ids)} Viral Moments) 🔥😳"
-    chapters_text = "\n".join(chapters)
-    description = (
-        f"🔥 {len(compiled_ids)} of the smoothest, funniest, and wildest public rizz moments back-to-back!\n\n"
+
+    intro = (
+        f"🔥 {len(compiled_ids)} of the smoothest, funniest, and wildest public rizz, street interview, "
+        f"and Omegle pickup line moments back-to-back!\n\n"
         f"👍 Like this video & 🔔 Subscribe to {CHANNEL_NAME} ({CHANNEL_HANDLE}) for daily rizz!\n\n"
-        f"🙌 All rights belong to the respective creators. Reach out at dailydoseofrizz01@gmail.com for any concerns.\n\n"
-        f"⏱️ Chapters:\n{chapters_text}\n\n"
-        f"#rizz #publicrizz #streetinterview #wrizz #rizzcompilation #pickuplines"
     )
+    footer = (
+        "\n\n⚖️ Copyright Disclaimer:\n"
+        "Under Section 107 of the Copyright Act 1976, allowance is made for \"fair use\" for purposes "
+        "such as criticism, comment, entertainment, and parody. This compilation is edited for "
+        "entertainment purposes only and we do not claim ownership of the original clips.\n"
+        "🙌 All rights belong to the respective creator. Reach out at dailydoseofrizz01@gmail.com "
+        "for any concerns or prompt removal.\n\n"
+        "#rizz #publicrizz #wrizz #streetinterview #pickuplines #rizzcompilation #omegle #viral"
+    )
+
+    # Fit as many clickable chapters as possible without pushing the disclaimer/hashtags past 5,000 chars
+    chapters_header = "⏱️ Chapters:\n"
+    budget = 4950 - len(intro) - len(chapters_header) - len(footer)
+    fitted_chapters = []
+    used = 0
+    for ch in chapters:
+        if used + len(ch) + 1 > budget:
+            break
+        fitted_chapters.append(ch)
+        used += len(ch) + 1
+
+    description = f"{intro}{chapters_header}" + "\n".join(fitted_chapters) + footer
 
     yt_id = upload_compilation_to_youtube(final_mp4, video_title, description)
 
