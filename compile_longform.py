@@ -35,7 +35,7 @@ WORK_DIR = Path("work_compile")
 SEGMENTS_DIR = WORK_DIR / "segments"
 ASSETS_DIR = Path("assets")
 TRANSITION_VIDEO = ASSETS_DIR / "Transition" / "video_1.mp4"
-CHANNEL_LOGO = ASSETS_DIR / "logo.png"
+CHANNEL_LOGO = ASSETS_DIR / "Logo.png"
 FALLBACK_WATERMARK = ASSETS_DIR / "watermark.png"
 FONTS_DIR = ASSETS_DIR / "fonts"
 POSTED_HISTORY_FILE = Path("posted_history.json")
@@ -204,9 +204,18 @@ def load_channel_logo(max_size: int) -> Image.Image | None:
     if not logo_path:
         return None
     img = Image.open(logo_path).convert("RGBA")
-    img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    return img
+    side = min(img.size)
+    left = (img.width - side) // 2
+    top = (img.height - side) // 2
+    img = img.crop((left, top, left + side, top + side))
+    img = img.resize((max_size, max_size), Image.Resampling.LANCZOS)
 
+    # Mask into a clean circle (removes square black corners & bottom-right sparkle)
+    mask = Image.new("L", (max_size, max_size), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, max_size - 1, max_size - 1), fill=255)
+    out = Image.new("RGBA", (max_size, max_size), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    return out
 
 def apply_opacity(img: Image.Image, opacity: float) -> Image.Image:
     """Scales the alpha channel of an RGBA image to make it more transparent."""
