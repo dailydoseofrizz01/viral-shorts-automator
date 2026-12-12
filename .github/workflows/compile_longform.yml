@@ -1,0 +1,98 @@
+name: Auto-Compile 90 Shorts to Long-Form YouTube Video
+
+on:
+  schedule:
+    # Check once daily at 23:30 UTC (exits in ~5s if fewer than 90 new Shorts exist)
+    - cron: '30 23 * * *'
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: 'Number of new Shorts to compile (use 3 for a quick test, 90 for full)'
+        required: false
+        default: '90'
+      privacy:
+        description: 'YouTube privacy status (public, unlisted, private)'
+        required: false
+        default: 'public'
+
+concurrency:
+  group: compile-longform-video
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  compile-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
+          df -h
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Start Cloudflare WARP & YouTube PO Token Provider
+        run: |
+          docker run -d --name warp --restart unless-stopped \
+            --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+            -e WARP_SLEEP=2 \
+            -p 127.0.0.1:1080:1080 \
+            caomingjun/warp:latest
+
+          docker run -d --name bgutil-provider --restart unless-stopped \
+            -p 127.0.0.1:4416:4416 \
+            brainicism/bgutil-ytdlp-pot-provider:latest
+
+          for i in $(seq 1 30); do
+            if curl -s --socks5-hostname 127.0.0.1:1080 https://cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              echo "Cloudflare WARP proxy ready!"
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -q --upgrade yt-dlp bgutil-ytdlp-pot-provider pillow requests google-auth google-api-python-client
+
+      - name: Check Count & Build Long-Form Compilation
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+          COMPILATION_BATCH_SIZE: ${{ github.event.inputs.batch_size || '90' }}
+          COMPILATION_PRIVACY: ${{ github.event.inputs.privacy || 'public' }}
+        run: python compile_longform.py
+
+      - name: Auto-Sync Refreshed YouTube Cookies
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.COOKIE_SYNC_PAT }}
+        run: |
+          if [ -n "$GH_TOKEN" ] && [ -f work_compile/cookies_ok.flag ] && [ -s work_compile/cookies.txt ] && grep -q "youtube.com" work_compile/cookies.txt; then
+            gh secret set YTDLP_COOKIES < work_compile/cookies.txt
+            echo "Synced refreshed YouTube cookies to GitHub Secret."
+          fi
+
+      - name: Commit Updated Compiled History
+        run: |
+          if [ -f compiled_history.json ] && ! git diff --quiet compiled_history.json 2>/dev/null || [ -n "$(git status --porcelain compiled_history.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add compiled_history.json
+            git commit -m "Log compiled long-form episode [skip ci]"
+            git push
+          fi
