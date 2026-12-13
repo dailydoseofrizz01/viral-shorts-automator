@@ -619,7 +619,7 @@ def main():
         "such as criticism, comment, entertainment, and parody. This compilation is edited for "
         "entertainment purposes only and we do not claim ownership of the original clips.\n"
         "🙌 All rights belong to the respective creator. Reach out at dailydoseofrizz01@gmail.com "
-        "for any concerns or prompt removal.\n\n"
+        "for any concerns.\n\n"
         "#rizz #publicrizz #wrizz #streetinterview #pickuplines #rizzcompilation #omegle #viral"
     )
 
