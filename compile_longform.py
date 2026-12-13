@@ -122,13 +122,12 @@ def is_warp_live() -> bool:
 # ================= STEP 1: FETCH LATEST UNCOMPILED SHORTS =================
 def fetch_channel_shorts(cookies_arg: list) -> list:
     """
-    Fetches latest public Shorts from CHANNEL_SHORTS_URL (newest first) via yt-dlp.
-    Falls back to posted_history.json if the channel scan returns nothing.
+    Fetches ALL public Shorts from CHANNEL_SHORTS_URL in chronological order
+    (oldest -> newest) so compilations strictly batch 1-90, 91-180, 181-270, etc.
     """
     cmd = [
         "yt-dlp",
         "--flat-playlist",
-        "--playlist-end", str(max(BATCH_SIZE + 40, 200)),
         "--dump-single-json",
         "--no-warnings",
     ]
@@ -156,10 +155,11 @@ def fetch_channel_shorts(cookies_arg: list) -> list:
             pass
 
     if items:
+        items.reverse()  # Oldest -> Newest (Shorts 1-90, then 91-180, then 181-270)
         print(f"[Discovery] Found {len(items)} Shorts on {CHANNEL_SHORTS_URL}", flush=True)
         return items
 
-    # Fallback: read yt_id entries logged by main.py in posted_history.json
+    # Fallback: read yt_id entries logged by main.py in posted_history.json (oldest -> newest)
     if POSTED_HISTORY_FILE.exists():
         hist = json.loads(POSTED_HISTORY_FILE.read_text(encoding="utf-8"))
         rows = []
@@ -168,7 +168,7 @@ def fetch_channel_shorts(cookies_arg: list) -> list:
                 yt_id = rec.get("yt_id")
                 if yt_id:
                     rows.append((rec.get("posted_utc", ""), yt_id))
-        rows.sort(key=lambda x: x[0], reverse=True)
+        rows.sort(key=lambda x: x[0])
         fallback_items = [
             {"id": vid, "title": f"Rizz Clip {i + 1}", "url": f"https://www.youtube.com/watch?v={vid}"}
             for i, (_, vid) in enumerate(rows)
