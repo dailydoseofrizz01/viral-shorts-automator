@@ -1,0 +1,24 @@
+{
+  "clips": {
+    "youtube_8cCYhrsTYgU": [
+      {
+        "start": 0.0,
+        "end": 19.3,
+        "meme": "shrek-shrek-rizz.mp4",
+        "audio": "Ultimate rizzler.mp3",
+        "yt_id": "a6oPOvQJCN4",
+        "ig_id": "17892566643652850",
+        "posted_utc": "2026-12-13T17:01:25.929612+00:00"
+      }
+    ]
+  },
+  "rejected": [
+    "youtube_8NExmfRSP2I"
+  ],
+  "recent_memes": [
+    "shrek-shrek-rizz.mp4"
+  ],
+  "recent_audio": [
+    "Ultimate rizzler.mp3"
+  ]
+}
