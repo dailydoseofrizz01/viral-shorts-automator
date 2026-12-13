@@ -177,8 +177,7 @@ def fetch_channel_shorts(cookies_arg: list) -> list:
         return fallback_items
 
     return []
-
-
+    
 # ================= STEP 2: GENERATE TRANSLUCENT OVERLAYS (PILLOW) =================
 def load_font(size: int) -> ImageFont.FreeTypeFont:
     candidates = []
@@ -546,6 +545,8 @@ def main():
     compiled_ids = []
     elapsed = 0.0
 
+    consecutive_failures = 0
+
     for idx, item in enumerate(target_batch):
         raw_mp4 = WORK_DIR / f"raw_{idx:03d}.mp4"
         seg_ts = SEGMENTS_DIR / f"seg_{idx:03d}.ts"
@@ -556,8 +557,12 @@ def main():
         print(f"\n[Clip {idx + 1}/{len(target_batch)}] Downloading {item['id']} — {item['title']}", flush=True)
         if not download_short(item["url"], cookies_arg, raw_mp4):
             print(f"[WARN] Skipping unavailable Short {item['id']}", flush=True)
+            consecutive_failures += 1
+            if consecutive_failures >= 5:
+                raise RuntimeError("5 consecutive Shorts failed to download — check [yt-dlp ERR] above.")
             continue
-
+        consecutive_failures = 0
+    
         show_cta = (idx == 0) or ((idx + 1) % CTA_EVERY_N_CLIPS == 0) or (idx == len(target_batch) - 1)
         try:
             seg_dur = encode_short_segment(raw_mp4, seg_ts, cta_overlay if show_cta else None)
