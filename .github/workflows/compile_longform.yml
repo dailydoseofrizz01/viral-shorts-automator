@@ -2,59 +2,80 @@ name: Auto-Compile 90 Shorts to Long-Form YouTube Video
 
 on:
   schedule:
-    # Check once daily at 23:30 UTC (exits in ~5s if fewer than 90 new Shorts exist)
-    - cron: '30 23 * * *'
+    # Checks on the 1st & 16th (23:30 UTC), with 4 automatic daily retry days if <90 Shorts
+    - cron: '30 23 1-5,16-20 * *'
   workflow_dispatch:
     inputs:
       batch_size:
-        description: 'Number of new Shorts to compile (use 3 for a quick test, 90 for full)'
+        description: 'Number of new Shorts to compile'
         required: false
         default: '90'
       privacy:
         description: 'YouTube privacy status (public, unlisted, private)'
         required: false
-        default: 'public'
-
-concurrency:
-  group: compile-longform-video
-  cancel-in-progress: false
+        default: 'unlisted'
 
 permissions:
   contents: write
 
 jobs:
-  compile-and-upload:
+  check-shorts:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
+    outputs:
+      should_compile: ${{ steps.count.outputs.should_compile }}
     steps:
-      - name: Free Runner Disk Space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift || true
-          df -h
-
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Start Cloudflare WARP & YouTube PO Token Provider
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install yt-dlp
+        run: pip install -q --upgrade yt-dlp
+
+      - name: Check for 90 New Shorts
+        id: count
+        env:
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+          COMPILATION_BATCH_SIZE: ${{ github.event.inputs.batch_size || '90' }}
+        run: python check_90_shorts.py
+
+  compile-and-upload:
+    needs: check-shorts
+    if: needs.check-shorts.outputs.should_compile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg & Fontconfig
         run: |
-          docker run -d --name warp --restart unless-stopped \
-            --cap-add NET_ADMIN --cap-add SYS_ADMIN \
-            -e WARP_SLEEP=2 \
-            -p 127.0.0.1:1080:1080 \
-            caomingjun/warp:latest
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fontconfig
 
-          docker run -d --name bgutil-provider --restart unless-stopped \
-            -p 127.0.0.1:4416:4416 \
-            brainicism/bgutil-ytdlp-pot-provider:latest
+      - name: Setup Deno (Required for yt-dlp YouTube JS extraction)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
 
-          for i in $(seq 1 30); do
-            if curl -s --socks5-hostname 127.0.0.1:1080 https://cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
-              echo "Cloudflare WARP proxy ready!"
-              break
-            fi
-            sleep 2
-          done
+      - name: Start YouTube PO Token Provider (bgutil) & Cloudflare WARP Proxy
+        run: |
+          docker run --name bgutil-provider -d -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider || true
+
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-warp || true
+
+          sudo systemctl start warp-svc || true
+          sleep 3
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy || true
+          warp-cli --accept-tos proxy port 1080 || true
+          warp-cli --accept-tos connect || true
+          sleep 4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -63,8 +84,6 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install -q --upgrade "yt-dlp[default]" bgutil-ytdlp-pot-provider pillow requests google-auth google-api-python-client
 
       - name: Check Count & Build Long-Form Compilation
@@ -83,8 +102,8 @@ jobs:
           GH_TOKEN: ${{ secrets.COOKIE_SYNC_PAT }}
         run: |
           if [ -n "$GH_TOKEN" ] && [ -f work_compile/cookies_ok.flag ] && [ -s work_compile/cookies.txt ] && grep -q "youtube.com" work_compile/cookies.txt; then
-            gh secret set YTDLP_COOKIES < work_compile/cookies.txt
-            echo "Synced refreshed YouTube cookies to GitHub Secret."
+            base64 -w 0 work_compile/cookies.txt | gh secret set YTDLP_COOKIES --repo "${{ github.repository }}"
+            echo "[Sync] Updated YTDLP_COOKIES secret."
           fi
 
       - name: Commit Updated Compiled History
@@ -93,7 +112,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add compiled_history.json
-            git commit -m "Log compiled long-form episode [skip ci]"
+            git commit -m "chore: log compiled long-form episode [skip ci]"
             git pull --rebase origin main
             git push
           fi
