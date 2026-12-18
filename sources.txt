@@ -22,5 +22,11 @@ https://www.youtube.com/@yungemannn/videos
 https://www.youtube.com/@22francc/videos
 https://www.youtube.com/@agunggpranata/videos
 https://www.youtube.com/@jaythrock/videos
+https://www.youtube.com/@Halsinz/videos
+https://www.youtube.com/@Halsinz/shorts
+https://www.youtube.com/@ColdApproachRizz/videos
+https://www.youtube.com/@RizzDistrict-usa/shorts
+https://www.youtube.com/@sebastiangreygame/shorts
+
 
 # Add direct YouTube long-form URLs, YouTube Shorts, or Instagram Reel URLs below (1 per line):
