@@ -89,7 +89,10 @@
     "bAmOajPuYX8",
     "tHlanKnp5R8",
     "3tf9SqDJpsI",
-    "YVnrNX1zNdA"
+    "YVnrNX1zNdA",
+    "ZKVp255teho",
+    "Uyzi1QUI85E",
+    "yguBLBE09Ks"
   ],
   "compilations": [
     {
@@ -98,6 +101,13 @@
       "clip_count": 90,
       "duration_min": 51.4,
       "created_utc": "2026-12-13T12:55:58.651453+00:00"
+    },
+    {
+      "episode": 2,
+      "yt_id": "lo0yyQ5ZQD8",
+      "clip_count": 3,
+      "duration_min": 1.6,
+      "created_utc": "2026-12-18T20:16:08.727864+00:00"
     }
   ]
 }
