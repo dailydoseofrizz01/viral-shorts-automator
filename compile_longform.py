@@ -312,6 +312,9 @@ def download_short(video_url: str, cookies_arg: list, out_path: Path) -> bool:
     base_opts = [
         "--js-runtimes", "deno",
         "--remote-components", "ejs:github",
+        "--socket-timeout", "15",
+        "--retries", "2",
+        "--fragment-retries", "2",
         "--no-warnings",
     ]
     warp = is_warp_live()
@@ -319,36 +322,39 @@ def download_short(video_url: str, cookies_arg: list, out_path: Path) -> bool:
 
     strategies = []
     if warp and cookies_arg:
-        strategies.append([*warp_arg, *cookies_arg, "--sleep-requests", "1"])
-        strategies.append([*warp_arg, *cookies_arg, "--extractor-args", "youtube:player_client=tv,web"])
-    if warp:
-        strategies.append([*warp_arg, "--extractor-args", "youtube:player_client=android_vr,mweb", "--sleep-requests", "1"])
-        strategies.append([*warp_arg, "--sleep-requests", "1"])
+        strategies.append(("WARP+cookies", [*warp_arg, *cookies_arg]))
+        strategies.append(("WARP+cookies+tv", [*warp_arg, *cookies_arg, "--extractor-args", "youtube:player_client=tv,web"]))
     if cookies_arg:
-        strategies.append([*cookies_arg, "--force-ipv4", "--sleep-requests", "1"])
-    strategies.append(["--force-ipv4", "--extractor-args", "youtube:player_client=android_vr,mweb", "--sleep-requests", "1"])
+        strategies.append(("direct+cookies", [*cookies_arg, "--force-ipv4"]))
+    if warp:
+        strategies.append(("WARP+android_vr", [*warp_arg, "--extractor-args", "youtube:player_client=android_vr"]))
 
-    last_err = ""
-    for extra_args in strategies:
+    for label, extra_args in strategies:
         if out_path.exists():
             out_path.unlink()
-        res = run_cmd([
+        cmd = [
             "yt-dlp", *base_opts, *extra_args,
             "-f", fmt,
             "--merge-output-format", "mp4",
             "-o", str(out_path),
             video_url,
-        ], check=False)
+        ]
+        print(f"[CMD:{label}] {' '.join(cmd)}", flush=True)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            print(f"[yt-dlp TIMEOUT:{label}] Exceeded 90s — moving to next strategy.", flush=True)
+            continue
+
         if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 50_000:
             if "--cookies" in extra_args:
                 (WORK_DIR / "cookies_ok.flag").write_text("ok", encoding="utf-8")
             return True
+
         err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
         if err_lines:
-            last_err = " | ".join(err_lines[-2:])
+            print(f"[yt-dlp ERR:{label}] {' | '.join(err_lines[-2:])}", flush=True)
 
-    if last_err:
-        print(f"[yt-dlp ERR] {last_err}", flush=True)
     return False
 
 def build_transition_segment(brand_overlay: Path, out_ts: Path) -> float:
