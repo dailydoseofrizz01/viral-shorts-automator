@@ -305,25 +305,35 @@ def build_cta_overlay(out_path: Path):
 
 # ================= STEP 3: DOWNLOAD & NORMALIZE TO 1920x1080 TS =================
 def download_short(video_url: str, cookies_arg: list, out_path: Path) -> bool:
-    fmt = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+    fmt = (
+        "bestvideo[width<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+    )
+    base_opts = [
+        "--js-runtimes", "deno",
+        "--remote-components", "ejs:github",
+        "--no-warnings",
+    ]
     warp = is_warp_live()
     warp_arg = ["--proxy", "socks5h://127.0.0.1:1080"] if warp else []
 
     strategies = []
     if warp and cookies_arg:
         strategies.append([*warp_arg, *cookies_arg, "--sleep-requests", "1"])
-        strategies.append([*warp_arg, *cookies_arg, "--extractor-args", "youtube:fetch_pot=never"])
+        strategies.append([*warp_arg, *cookies_arg, "--extractor-args", "youtube:player_client=tv,web"])
     if warp:
+        strategies.append([*warp_arg, "--extractor-args", "youtube:player_client=android_vr,mweb", "--sleep-requests", "1"])
         strategies.append([*warp_arg, "--sleep-requests", "1"])
     if cookies_arg:
         strategies.append([*cookies_arg, "--force-ipv4", "--sleep-requests", "1"])
-    strategies.append(["--force-ipv4", "--sleep-requests", "1"])
+    strategies.append(["--force-ipv4", "--extractor-args", "youtube:player_client=android_vr,mweb", "--sleep-requests", "1"])
 
+    last_err = ""
     for extra_args in strategies:
         if out_path.exists():
             out_path.unlink()
         res = run_cmd([
-            "yt-dlp", *extra_args,
+            "yt-dlp", *base_opts, *extra_args,
             "-f", fmt,
             "--merge-output-format", "mp4",
             "-o", str(out_path),
@@ -333,8 +343,13 @@ def download_short(video_url: str, cookies_arg: list, out_path: Path) -> bool:
             if "--cookies" in extra_args:
                 (WORK_DIR / "cookies_ok.flag").write_text("ok", encoding="utf-8")
             return True
-    return False
+        err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+        if err_lines:
+            last_err = " | ".join(err_lines[-2:])
 
+    if last_err:
+        print(f"[yt-dlp ERR] {last_err}", flush=True)
+    return False
 
 def build_transition_segment(brand_overlay: Path, out_ts: Path) -> float:
     if not TRANSITION_VIDEO.exists():
