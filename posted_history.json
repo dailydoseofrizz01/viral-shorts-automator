@@ -65,23 +65,34 @@
         "ig_id": "18426405430087598",
         "posted_utc": "2026-12-20T10:11:27.325000+00:00"
       }
+    ],
+    "youtube_kumHcq0k8as": [
+      {
+        "start": 10.0,
+        "end": 26.5,
+        "meme": "CEO of rizz.mp4",
+        "audio": "Ultimate rizzler.mp3",
+        "yt_id": "uAfTMVC1K2g",
+        "ig_id": "18115478660626122",
+        "posted_utc": "2026-12-20T16:38:46.397167+00:00"
+      }
     ]
   },
   "rejected": [],
   "recent_memes": [
-    "shrek-shrek-rizz.mp4",
     "CEO of rizz.mp4",
     "impossible-aaa.mp4",
     "videoplayback.mp4",
     "shrek-shrek-rizz.mp4",
-    "vince-carter-vince-carter-crying.mp4"
+    "vince-carter-vince-carter-crying.mp4",
+    "CEO of rizz.mp4"
   ],
   "recent_audio": [
-    "Ultimate rizzler.mp3",
     "jmsn-love-me-grok-song.mp3",
     "2017x rizz #meme #sonic.mp3",
     "Ultimate rizzler.mp3",
     "jmsn-love-me-grok-song.mp3",
-    "2017x rizz #meme #sonic.mp3"
+    "2017x rizz #meme #sonic.mp3",
+    "Ultimate rizzler.mp3"
   ]
 }
